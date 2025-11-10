@@ -1,0 +1,401 @@
+{
+  "line": 1,
+  "column": 1,
+  "node_type": "Program",
+  "definitions": [
+    {
+      "line": 1,
+      "column": 1,
+      "node_type": "FunctionDef",
+      "name": "add",
+      "params": [
+        {
+          "line": 1,
+          "column": 14,
+          "node_type": "VariableDecl",
+          "name": "x",
+          "type_name": "INTEGER",
+          "size": null
+        },
+        {
+          "line": 1,
+          "column": 25,
+          "node_type": "VariableDecl",
+          "name": "y",
+          "type_name": "INTEGER",
+          "size": null
+        }
+      ],
+      "locals": [
+        {
+          "line": 2,
+          "column": 5,
+          "node_type": "VariableDecl",
+          "name": "result",
+          "type_name": "INTEGER",
+          "size": null
+        }
+      ],
+      "body": [
+        {
+          "line": 3,
+          "column": 5,
+          "node_type": "LetStatement",
+          "variable": "result",
+          "expression": {
+            "line": 3,
+            "column": 20,
+            "node_type": "BinaryOp",
+            "left": {
+              "line": 3,
+              "column": 18,
+              "node_type": "Variable",
+              "name": "x"
+            },
+            "operator": "+",
+            "right": {
+              "line": 3,
+              "column": 22,
+              "node_type": "Variable",
+              "name": "y"
+            }
+          }
+        },
+        {
+          "line": 4,
+          "column": 5,
+          "node_type": "ReturnStatement",
+          "expression": {
+            "line": 4,
+            "column": 12,
+            "node_type": "Variable",
+            "name": "result"
+          }
+        }
+      ],
+      "return_type": null
+    }
+  ],
+  "main": {
+    "line": 7,
+    "column": 1,
+    "node_type": "MainBlock",
+    "locals": [
+      {
+        "line": 8,
+        "column": 5,
+        "node_type": "VariableDecl",
+        "name": "i",
+        "type_name": "INTEGER",
+        "size": null
+      },
+      {
+        "line": 9,
+        "column": 5,
+        "node_type": "VariableDecl",
+        "name": "j",
+        "type_name": "INTEGER",
+        "size": null
+      },
+      {
+        "line": 10,
+        "column": 5,
+        "node_type": "VariableDecl",
+        "name": "name",
+        "type_name": "CHAR",
+        "size": "20"
+      }
+    ],
+    "body": [
+      {
+        "line": 12,
+        "column": 5,
+        "node_type": "LetStatement",
+        "variable": "i",
+        "expression": {
+          "line": 12,
+          "column": 13,
+          "node_type": "Literal",
+          "value": "10",
+          "type_name": "INTEGER"
+        }
+      },
+      {
+        "line": 13,
+        "column": 5,
+        "node_type": "LetStatement",
+        "variable": "j",
+        "expression": {
+          "line": 13,
+          "column": 13,
+          "node_type": "Literal",
+          "value": "5",
+          "type_name": "INTEGER"
+        }
+      },
+      {
+        "line": 14,
+        "column": 5,
+        "node_type": "LetStatement",
+        "variable": "name",
+        "expression": {
+          "line": 14,
+          "column": 16,
+          "node_type": "Literal",
+          "value": "\"Test\"",
+          "type_name": "STRING"
+        }
+      },
+      {
+        "line": 16,
+        "column": 5,
+        "node_type": "DisplayStatement",
+        "expressions": [
+          {
+            "line": 16,
+            "column": 13,
+            "node_type": "Literal",
+            "value": "\"Starting program\"",
+            "type_name": "STRING"
+          }
+        ]
+      },
+      {
+        "line": 17,
+        "column": 5,
+        "node_type": "DisplayStatement",
+        "expressions": [
+          {
+            "line": 17,
+            "column": 13,
+            "node_type": "Literal",
+            "value": "\"i = \"",
+            "type_name": "STRING"
+          },
+          {
+            "line": 17,
+            "column": 21,
+            "node_type": "Variable",
+            "name": "i"
+          }
+        ]
+      },
+      {
+        "line": 19,
+        "column": 5,
+        "node_type": "IfStatement",
+        "condition": {
+          "line": 19,
+          "column": 10,
+          "node_type": "BinaryOp",
+          "left": {
+            "line": 19,
+            "column": 8,
+            "node_type": "Variable",
+            "name": "i"
+          },
+          "operator": ">",
+          "right": {
+            "line": 19,
+            "column": 12,
+            "node_type": "Variable",
+            "name": "j"
+          }
+        },
+        "then_body": [
+          {
+            "line": 20,
+            "column": 9,
+            "node_type": "DisplayStatement",
+            "expressions": [
+              {
+                "line": 20,
+                "column": 17,
+                "node_type": "Literal",
+                "value": "\"i is greater\"",
+                "type_name": "STRING"
+              }
+            ]
+          },
+          {
+            "line": 21,
+            "column": 9,
+            "node_type": "LetStatement",
+            "variable": "i",
+            "expression": {
+              "line": 21,
+              "column": 17,
+              "node_type": "FunctionCall",
+              "name": "add",
+              "arguments": [
+                {
+                  "line": 21,
+                  "column": 21,
+                  "node_type": "Variable",
+                  "name": "i"
+                },
+                {
+                  "line": 21,
+                  "column": 24,
+                  "node_type": "Variable",
+                  "name": "j"
+                }
+              ]
+            }
+          }
+        ],
+        "else_body": [
+          {
+            "line": 23,
+            "column": 9,
+            "node_type": "DisplayStatement",
+            "expressions": [
+              {
+                "line": 23,
+                "column": 17,
+                "node_type": "Literal",
+                "value": "\"j is greater or equal\"",
+                "type_name": "STRING"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "line": 26,
+        "column": 5,
+        "node_type": "ForStatement",
+        "variable": "i",
+        "start": {
+          "line": 26,
+          "column": 13,
+          "node_type": "Literal",
+          "value": "1",
+          "type_name": "INTEGER"
+        },
+        "end": {
+          "line": 26,
+          "column": 18,
+          "node_type": "Literal",
+          "value": "5",
+          "type_name": "INTEGER"
+        },
+        "body": [
+          {
+            "line": 27,
+            "column": 9,
+            "node_type": "DisplayStatement",
+            "expressions": [
+              {
+                "line": 27,
+                "column": 17,
+                "node_type": "Literal",
+                "value": "\"Loop iteration: \"",
+                "type_name": "STRING"
+              },
+              {
+                "line": 27,
+                "column": 37,
+                "node_type": "Variable",
+                "name": "i"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "line": 30,
+        "column": 5,
+        "node_type": "WhileStatement",
+        "condition": {
+          "line": 30,
+          "column": 13,
+          "node_type": "BinaryOp",
+          "left": {
+            "line": 30,
+            "column": 11,
+            "node_type": "Variable",
+            "name": "j"
+          },
+          "operator": ">",
+          "right": {
+            "line": 30,
+            "column": 15,
+            "node_type": "Literal",
+            "value": "0",
+            "type_name": "INTEGER"
+          }
+        },
+        "body": [
+          {
+            "line": 31,
+            "column": 9,
+            "node_type": "LetStatement",
+            "variable": "j",
+            "expression": {
+              "line": 31,
+              "column": 19,
+              "node_type": "BinaryOp",
+              "left": {
+                "line": 31,
+                "column": 17,
+                "node_type": "Variable",
+                "name": "j"
+              },
+              "operator": "-",
+              "right": {
+                "line": 31,
+                "column": 21,
+                "node_type": "Literal",
+                "value": "1",
+                "type_name": "INTEGER"
+              }
+            }
+          },
+          {
+            "line": 32,
+            "column": 9,
+            "node_type": "DisplayStatement",
+            "expressions": [
+              {
+                "line": 32,
+                "column": 17,
+                "node_type": "Literal",
+                "value": "\"Countdown: \"",
+                "type_name": "STRING"
+              },
+              {
+                "line": 32,
+                "column": 32,
+                "node_type": "Variable",
+                "name": "j"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "line": 35,
+        "column": 5,
+        "node_type": "CallStatement",
+        "function": "add",
+        "arguments": [
+          {
+            "line": 35,
+            "column": 14,
+            "node_type": "Literal",
+            "value": "10",
+            "type_name": "INTEGER"
+          },
+          {
+            "line": 35,
+            "column": 18,
+            "node_type": "Literal",
+            "value": "20",
+            "type_name": "INTEGER"
+          }
+        ]
+      }
+    ]
+  }
+}

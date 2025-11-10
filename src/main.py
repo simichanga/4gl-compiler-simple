@@ -9,16 +9,46 @@ Provides command-line interface, file processing, and compilation pipeline.
 import argparse
 import sys
 import os
+import json
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Union
+from dataclasses import is_dataclass, asdict
 
 # Add src directory to Python path for module imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from lexer.lexer import Lexer
-from lexer.tokens import Token
+from lexer.tokens import Token, TokenType
 from parser.parser import Parser
-from parser.ast_nodes import Program
+from parser.ast_nodes import Program, ASTNode
+
+
+class JSONEncoder(json.JSONEncoder):
+    """Custom JSON encoder for AST nodes and tokens."""
+    
+    def default(self, obj: Any) -> Any:
+        # Handle Token objects
+        if isinstance(obj, Token):
+            return {
+                'type': obj.type.name,
+                'value': obj.value,
+                'line': obj.line,
+                'column': obj.column
+            }
+        # Handle TokenType enum
+        elif isinstance(obj, TokenType):
+            return obj.name
+        # Handle dataclasses (AST nodes)
+        elif is_dataclass(obj):
+            result = asdict(obj)
+            # Remove line/column if they're 0 to reduce noise
+            if 'line' in result and result['line'] == 0:
+                del result['line']
+            if 'column' in result and result['column'] == 0:
+                del result['column']
+            return result
+        # Handle other objects
+        return super().default(obj)
 
 
 class Compiler:
@@ -72,53 +102,13 @@ class Compiler:
         self.ast = self.parser.parse()
         return self.ast
     
-    def print_tokens(self, tokens: List[Token]) -> None:
-        """Pretty print tokens for debugging."""
-        print("\n" + "="*50)
-        print("TOKENS")
-        print("="*50)
-        for i, token in enumerate(tokens):
-            print(f"{i:3d}: {token}")
+    def export_tokens_json(self, tokens: List[Token]) -> str:
+        """Export tokens as JSON string."""
+        return json.dumps(tokens, cls=JSONEncoder, indent=2)
     
-    def print_ast(self, ast: Program, indent: int = 0) -> None:
-        """Pretty print AST for debugging."""
-        prefix = "  " * indent
-        
-        if indent == 0:
-            print("\n" + "="*50)
-            print("ABSTRACT SYNTAX TREE")
-            print("="*50)
-        
-        if isinstance(ast, Program):
-            print(f"{prefix}Program (line {ast.line}, col {ast.column}):")
-            print(f"{prefix}  Definitions: {len(ast.definitions)}")
-            for definition in ast.definitions:
-                self.print_ast(definition, indent + 2)
-            
-            if ast.main:
-                print(f"{prefix}  Main Block:")
-                self.print_ast(ast.main, indent + 2)
-                
-        elif hasattr(ast, '__dataclass_fields__'):
-            # Handle dataclass objects
-            class_name = ast.__class__.__name__
-            print(f"{prefix}{class_name} (line {ast.line}, col {ast.column}):")
-            
-            for field in ast.__dataclass_fields__:
-                if field not in ['line', 'column']:
-                    value = getattr(ast, field)
-                    if isinstance(value, list):
-                        print(f"{prefix}  {field}: [{len(value)} items]")
-                        for item in value:
-                            self.print_ast(item, indent + 3)
-                    elif hasattr(value, '__dataclass_fields__'):
-                        print(f"{prefix}  {field}:")
-                        self.print_ast(value, indent + 3)
-                    else:
-                        print(f"{prefix}  {field}: {value}")
-        
-        else:
-            print(f"{prefix}{ast}")
+    def export_ast_json(self, ast: Program) -> str:
+        """Export AST as JSON string."""
+        return json.dumps(ast, cls=JSONEncoder, indent=2)
 
 
 class FileProcessor:
@@ -147,19 +137,36 @@ class FileProcessor:
             return file.read()
     
     @staticmethod
-    def write_output(content: str, output_path: str) -> None:
+    def write_json(data: str, output_path: str) -> None:
         """
-        Write output to file.
+        Write JSON data to file.
         
         Args:
-            content: Content to write
+            data: JSON string to write
             output_path: Path to output file
         """
         path = Path(output_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         
         with open(path, 'w', encoding='utf-8') as file:
-            file.write(content)
+            file.write(data)
+    
+    @staticmethod
+    def ensure_output_directory(source_file: str, output_dir: str = "output") -> Path:
+        """
+        Ensure output directory exists and return base path.
+        
+        Args:
+            source_file: Source file path
+            output_dir: Output directory name
+            
+        Returns:
+            Path to output directory
+        """
+        source_path = Path(source_file)
+        output_path = Path(output_dir) / source_path.stem
+        output_path.mkdir(parents=True, exist_ok=True)
+        return output_path
 
 
 class CommandLineInterface:
@@ -171,10 +178,11 @@ class CommandLineInterface:
             formatter_class=argparse.RawDescriptionHelpFormatter,
             epilog="""
 Examples:
-  python main.py program.4gl                    # Compile a file
-  python main.py program.4gl --tokens           # Show tokens
-  python main.py program.4gl --ast              # Show AST
-  python main.py program.4gl --output out.json  # Save output to file
+  python main.py program.4gl                    # Basic compilation
+  python main.py program.4gl --dump-tokens      # Dump tokens to JSON
+  python main.py program.4gl --dump-ast         # Dump AST to JSON
+  python main.py program.4gl --dump-all         # Dump both tokens and AST
+  python main.py program.4gl --output-dir build # Specify output directory
   python main.py program.4gl --verbose          # Detailed output
             """
         )
@@ -188,21 +196,28 @@ Examples:
         )
         
         self.parser.add_argument(
-            '--tokens', '-t',
+            '--dump-tokens',
             action='store_true',
-            help='Display tokens from lexical analysis'
+            help='Dump tokens to JSON file'
         )
         
         self.parser.add_argument(
-            '--ast', '-a',
+            '--dump-ast',
             action='store_true',
-            help='Display abstract syntax tree'
+            help='Dump AST to JSON file for visualization'
         )
         
         self.parser.add_argument(
-            '--output', '-o',
+            '--dump-all',
+            action='store_true',
+            help='Dump both tokens and AST to JSON files'
+        )
+        
+        self.parser.add_argument(
+            '--output-dir', '-d',
             type=str,
-            help='Output file path for compilation results'
+            default='output',
+            help='Output directory for dump files (default: output)'
         )
         
         self.parser.add_argument(
@@ -241,6 +256,15 @@ def main():
         cli.print_version()
         return 0
     
+    # Determine what to dump
+    dump_tokens = args.dump_tokens or args.dump_all
+    dump_ast = args.dump_ast or args.dump_all
+    
+    if not (dump_tokens or dump_ast):
+        print("No dump options specified. Use --dump-tokens, --dump-ast, or --dump-all")
+        cli.print_help()
+        return 1
+    
     try:
         # Initialize compiler and file processor
         compiler = Compiler()
@@ -256,18 +280,55 @@ def main():
             print(f"Source code length: {len(source_code)} characters")
             print(f"Source code lines: {source_code.count(chr(10)) + 1}")
         
+        # Ensure output directory exists
+        output_base = file_processor.ensure_output_directory(
+            args.source_file, 
+            args.output_dir
+        )
+        
+        if args.verbose:
+            print(f"Output directory: {output_base}")
+        
         # Compile the source code
         if args.verbose:
             print("Starting compilation...")
         
         result = compiler.compile(source_code)
         
-        # Handle output based on arguments
-        if args.tokens:
-            compiler.print_tokens(result['tokens'])
+        # Dump tokens to JSON if requested
+        if dump_tokens and result['tokens']:
+            tokens_json = compiler.export_tokens_json(result['tokens'])
+            tokens_file = output_base / "tokens.json"
+            file_processor.write_json(tokens_json, str(tokens_file))
+            
+            if args.verbose:
+                print(f"Tokens dumped to: {tokens_file}")
+                print(f"Number of tokens: {len(result['tokens'])}")
         
-        if args.ast and result['ast']:
-            compiler.print_ast(result['ast'])
+        # Dump AST to JSON if requested
+        if dump_ast and result['ast']:
+            ast_json = compiler.export_ast_json(result['ast'])
+            ast_file = output_base / "ast.json"
+            file_processor.write_json(ast_json, str(ast_file))
+            
+            if args.verbose:
+                print(f"AST dumped to: {ast_file}")
+                print("AST is ready for visualization with JSONCrack or similar tools")
+        
+        # Print compilation summary
+        if args.verbose:
+            print("\n" + "="*50)
+            print("COMPILATION SUMMARY")
+            print("="*50)
+            print(f"Source file: {args.source_file}")
+            print(f"Tokens generated: {len(result['tokens'])}")
+            print(f"AST generated: {result['ast'] is not None}")
+            print(f"Success: {result['success']}")
+            
+            if dump_tokens:
+                print(f"Tokens JSON: {output_base / 'tokens.json'}")
+            if dump_ast:
+                print(f"AST JSON: {output_base / 'ast.json'}")
         
         # Print errors if any
         if result['errors']:
@@ -276,22 +337,9 @@ def main():
             print("!"*50)
             for error in result['errors']:
                 print(f"ERROR: {error}")
+            return 1
         
-        # Save output to file if specified
-        if args.output and result['success']:
-            # For now, save a simple report. In the future, this could be
-            # JSON, bytecode, or other compilation artifacts
-            output_content = f"Compilation successful for {args.source_file}\n"
-            output_content += f"Tokens: {len(result['tokens'])}\n"
-            output_content += f"AST generated: {result['ast'] is not None}\n"
-            
-            file_processor.write_output(output_content, args.output)
-            
-            if args.verbose:
-                print(f"Output written to: {args.output}")
-        
-        # Return appropriate exit code
-        return 0 if result['success'] else 1
+        return 0
         
     except FileNotFoundError as e:
         print(f"Error: {e}")
