@@ -1,16 +1,20 @@
 # src/parser/ast_nodes.py
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional, Any
 
 @dataclass
 class ASTNode:
-    line: int
-    column: int
+    line: int = 0
+    column: int = 0
+    node_type: str = field(init=False)
+
+    def __post_init__(self):
+        self.node_type = self.__class__.__name__
 
 @dataclass
 class Program(ASTNode):
-    definitions: List['Definition']
-    main: Optional['MainBlock']
+    definitions: List['Definition'] = field(default_factory=list)
+    main: Optional['MainBlock'] = None
 
 @dataclass
 class Definition(ASTNode):
@@ -18,22 +22,22 @@ class Definition(ASTNode):
 
 @dataclass
 class VariableDecl(Definition):
-    name: str
-    type_name: str
+    name: str = ""
+    type_name: str = ""
     size: Optional[int] = None
 
 @dataclass
 class FunctionDef(Definition):
-    name: str
-    params: List[VariableDecl]
-    locals: List[VariableDecl]
-    body: List['Statement']
+    name: str = ""
+    params: List[VariableDecl] = field(default_factory=list)
+    locals: List[VariableDecl] = field(default_factory=list)
+    body: List['Statement'] = field(default_factory=list)
     return_type: Optional[str] = None
 
 @dataclass
 class MainBlock(ASTNode):
-    locals: List[VariableDecl]
-    body: List['Statement']
+    locals: List[VariableDecl] = field(default_factory=list)
+    body: List['Statement'] = field(default_factory=list)
 
 @dataclass
 class Statement(ASTNode):
@@ -41,39 +45,39 @@ class Statement(ASTNode):
 
 @dataclass
 class LetStatement(Statement):
-    variable: str
-    expression: 'Expression'
+    variable: str = ""
+    expression: 'Expression' = None
 
 @dataclass
 class DisplayStatement(Statement):
-    expressions: List['Expression']
+    expressions: List['Expression'] = field(default_factory=list)
 
 @dataclass
 class IfStatement(Statement):
-    condition: 'Expression'
-    then_body: List[Statement]
-    else_body: Optional[List[Statement]]
+    condition: 'Expression' = None
+    then_body: List[Statement] = field(default_factory=list)
+    else_body: Optional[List[Statement]] = None
 
 @dataclass
 class WhileStatement(Statement):
-    condition: 'Expression'
-    body: List[Statement]
+    condition: 'Expression' = None
+    body: List[Statement] = field(default_factory=list)
 
 @dataclass
 class ForStatement(Statement):
-    variable: str
-    start: 'Expression'
-    end: 'Expression'
-    body: List[Statement]
+    variable: str = ""
+    start: 'Expression' = None
+    end: 'Expression' = None
+    body: List[Statement] = field(default_factory=list)
 
 @dataclass
 class ReturnStatement(Statement):
-    expression: Optional['Expression']
+    expression: Optional['Expression'] = None
 
 @dataclass
 class CallStatement(Statement):
-    function: str
-    arguments: List['Expression']
+    function: str = ""
+    arguments: List['Expression'] = field(default_factory=list)
 
 @dataclass
 class Expression(ASTNode):
@@ -81,25 +85,25 @@ class Expression(ASTNode):
 
 @dataclass
 class BinaryOp(Expression):
-    left: Expression
-    operator: str
-    right: Expression
+    left: Expression = None
+    operator: str = ""
+    right: Expression = None
 
 @dataclass
 class UnaryOp(Expression):
-    operator: str
-    operand: Expression
+    operator: str = ""
+    operand: Expression = None
 
 @dataclass
 class Literal(Expression):
-    value: Any
-    type_name: str
+    value: Any = None
+    type_name: str = ""
 
 @dataclass
 class Variable(Expression):
-    name: str
+    name: str = ""
 
 @dataclass
 class FunctionCall(Expression):
-    name: str
-    arguments: List[Expression]
+    name: str = ""
+    arguments: List[Expression] = field(default_factory=list)
