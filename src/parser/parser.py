@@ -1,0 +1,611 @@
+"""4GL parser module.
+
+Transforms token streams from lexer output into Abstract Syntax Trees (ASTs).
+
+This is an LL(1) recursive descent parser for the Informix 4GL language.
+It handles:
+
+1. Program structures like functions, globals, and main blocks
+2. Basic statements (LET, DISPLAY, IF, WHILE, FOR, etc.)
+3. Expressions and operators
+4. Type specifications
+"""
+from typing import List, Optional
+
+from lexer.tokens import Token, TokenType
+from parser.ast_nodes import (BinaryOp, CallStatement, Definition,
+                                  DisplayStatement, Expression, ForStatement,
+                                  FunctionCall, FunctionDef, IfStatement,
+                                  LetStatement, Literal, MainBlock, Program,
+                                  ReturnStatement, Statement, UnaryOp,
+                                  Variable, VariableDecl, WhileStatement)
+
+
+class ParseError(Exception):
+    """Exception raised for parsing errors."""
+
+    def __init__(self, message: str, token: Token):
+        """Initialize the parse error with a message and token context."""
+        self.message = message
+        self.token = token
+        super().__init__(f"{message} at line {token.line}, column {token.column}")
+
+
+class Parser:
+    """Parser for 4GL source code that produces an Abstract Syntax Tree."""
+
+    def __init__(self, tokens: List[Token]):
+        """Initialize parser with a list of tokens to parse."""
+        if not tokens:
+            raise ValueError("Cannot initialize Parser with empty token list")
+        self.tokens = tokens
+        self.pos = 0
+        self.current_token = self.tokens[0]
+
+    def error(self, message: str) -> ParseError:
+        """Create a parse error with current token context."""
+        if not self.current_token:
+            # This shouldn't happen since we validate in __init__
+            raise ValueError("Parser in invalid state - no current token")
+        return ParseError(message, self.current_token)
+
+    def advance(self):
+        """Move to the next token, skipping newlines."""
+        self.pos += 1
+        while (
+            self.pos < len(self.tokens)
+            and self.tokens[self.pos].type == TokenType.NEWLINE
+        ):
+            self.pos += 1
+
+        if self.pos < len(self.tokens):
+            self.current_token = self.tokens[self.pos]
+        else:
+            # Always use last token (EOF) instead of None
+            self.current_token = self.tokens[-1]
+
+    def peek(self, offset: int = 1) -> Token:
+        """Look ahead at the next token without advancing.
+
+        Since we always have at least one token (EOF), this can't return None.
+        """
+        pos = self.pos + offset
+        # Skip newlines
+        while pos < len(self.tokens) and self.tokens[pos].type == TokenType.NEWLINE:
+            pos += 1
+        return self.tokens[min(pos, len(self.tokens) - 1)]
+
+    def expect(self, token_type: TokenType) -> Token:
+        """Consume a token of the expected type or raise an error."""
+        if self.current_token.type != token_type:
+            raise self.error(
+                (f"Expected {token_type.name}, " f"got {self.current_token.type.name}")
+            )
+        token = self.current_token
+        self.advance()
+        return token
+
+    def match(self, *token_types: TokenType) -> bool:
+        """Check if current token matches any of the given types."""
+        return self.current_token.type in token_types
+
+    # ========== Top Level Parsing ==========
+
+    def parse(self) -> Program:
+        """Parse the entire program."""
+        definitions: List[Definition] = []
+        main_block: Optional[MainBlock] = None
+
+        # Skip initial newlines
+        while self.match(TokenType.NEWLINE):
+            self.advance()
+
+        # Parse definitions (functions and global variables)
+        while not self.match(TokenType.MAIN, TokenType.EOF):
+            if self.match(TokenType.FUNCTION):
+                definitions.append(self.parse_function_def())
+            elif self.match(TokenType.DEFINE):
+                # Global variable - treat as function-level for now
+                definitions.append(self.parse_variable_decl())
+            else:
+                raise self.error(f"Unexpected token {self.current_token.type.name}")
+
+        # Parse MAIN block if present
+        if self.match(TokenType.MAIN):
+            main_block = self.parse_main_block()
+
+        return Program(definitions=definitions, main=main_block, line=1, column=1)
+
+    def parse_main_block(self) -> MainBlock:
+        """Parse MAIN ... END MAIN block."""
+        start_token = self.expect(TokenType.MAIN)
+
+        # Parse local variable declarations
+        locals_list: List[VariableDecl] = []
+        while self.match(TokenType.DEFINE):
+            locals_list.append(self.parse_variable_decl())
+
+        # Parse statements
+        body_list: List[Statement] = []
+        while not self.match(TokenType.END, TokenType.EOF):
+            body_list.append(self.parse_statement())
+
+        self.expect(TokenType.END)
+        self.expect(TokenType.MAIN)
+
+        return MainBlock(
+            locals=locals_list,
+            body=body_list,
+            line=start_token.line,
+            column=start_token.column,
+        )
+
+    def parse_function_def(self) -> FunctionDef:
+        """Parse FUNCTION name(params) ... END FUNCTION."""
+        start_token = self.expect(TokenType.FUNCTION)
+        name_token = self.expect(TokenType.IDENTIFIER)
+        name = name_token.value
+
+        # Parse parameters
+        params: List[VariableDecl] = []
+        if self.match(TokenType.LPAREN):
+            self.advance()
+            if not self.match(TokenType.RPAREN):
+                params.append(self.parse_parameter())
+                while self.match(TokenType.COMMA):
+                    self.advance()
+                    params.append(self.parse_parameter())
+            self.expect(TokenType.RPAREN)
+
+        # Parse local variables
+        locals_list: List[VariableDecl] = []
+        while self.match(TokenType.DEFINE):
+            locals_list.append(self.parse_variable_decl())
+
+        # Parse function body
+        body_list: List[Statement] = []
+        while not self.match(TokenType.END, TokenType.EOF):
+            body_list.append(self.parse_statement())
+
+        self.expect(TokenType.END)
+        self.expect(TokenType.FUNCTION)
+
+        return FunctionDef(
+            name=name,
+            params=params,
+            locals=locals_list,
+            body=body_list,
+            return_type=None,  # 4GL doesn't explicitly declare return types
+            line=start_token.line,
+            column=start_token.column,
+        )
+
+    def parse_parameter(self) -> VariableDecl:
+        """Parse a function parameter."""
+        name_token = self.expect(TokenType.IDENTIFIER)
+        type_name, size = self.parse_type()
+
+        return VariableDecl(
+            name=name_token.value,
+            type_name=type_name,
+            size=size,
+            line=name_token.line,
+            column=name_token.column,
+        )
+
+    def parse_variable_decl(self) -> VariableDecl:
+        """Parse DEFINE variable_name type[(size)]."""
+        start_token = self.expect(TokenType.DEFINE)
+        name_token = self.expect(TokenType.IDENTIFIER)
+
+        type_name, size = self.parse_type()
+
+        return VariableDecl(
+            name=name_token.value,
+            type_name=type_name,
+            size=size,
+            line=start_token.line,
+            column=start_token.column,
+        )
+
+    def parse_type(self) -> tuple[str, Optional[int]]:
+        """Parse a type specification, returns (type_name, size)."""
+        size = None
+
+        if self.match(TokenType.INTEGER_KW):
+            type_name = "INTEGER"
+            self.advance()
+        elif self.match(TokenType.SMALLINT):
+            type_name = "SMALLINT"
+            self.advance()
+        elif self.match(TokenType.FLOAT_KW):
+            type_name = "FLOAT"
+            self.advance()
+        elif self.match(TokenType.DATE):
+            type_name = "DATE"
+            self.advance()
+        elif self.match(TokenType.CHAR_KW):
+            type_name = "CHAR"
+            self.advance()
+            # CHAR(size)
+            if self.match(TokenType.LPAREN):
+                self.advance()
+                size_token = self.expect(TokenType.INTEGER)
+                size = size_token.value
+                self.expect(TokenType.RPAREN)
+        else:
+            msg = f"Expected type, got {self.current_token.type.name}"
+            raise self.error(msg)
+
+        return type_name, size
+
+    # ========== Statement Parsing ==========
+
+    def parse_statement(self) -> Statement:
+        """Parse a single statement."""
+        if self.match(TokenType.LET):
+            return self.parse_let_statement()
+        elif self.match(TokenType.DISPLAY):
+            return self.parse_display_statement()
+        elif self.match(TokenType.IF):
+            return self.parse_if_statement()
+        elif self.match(TokenType.WHILE):
+            return self.parse_while_statement()
+        elif self.match(TokenType.FOR):
+            return self.parse_for_statement()
+        elif self.match(TokenType.RETURN):
+            return self.parse_return_statement()
+        elif self.match(TokenType.CALL):
+            return self.parse_call_statement()
+        else:
+            raise self.error(
+                (
+                    f"Unexpected statement starting with "
+                    f"{self.current_token.type.name}"
+                )
+            )
+
+    def parse_let_statement(self) -> LetStatement:
+        """Parse LET variable = expression."""
+        start_token = self.expect(TokenType.LET)
+        var_token = self.expect(TokenType.IDENTIFIER)
+        self.expect(TokenType.ASSIGN)
+        expr = self.parse_expression()
+
+        return LetStatement(
+            variable=var_token.value,
+            expression=expr,
+            line=start_token.line,
+            column=start_token.column,
+        )
+
+    def parse_display_statement(self) -> DisplayStatement:
+        """Parse DISPLAY expr1, expr2, etc."""
+        start_token = self.expect(TokenType.DISPLAY)
+        expressions: List[Expression] = []
+
+        expressions.append(self.parse_expression())
+        while self.match(TokenType.COMMA):
+            self.advance()
+            expressions.append(self.parse_expression())
+
+        return DisplayStatement(
+            expressions=expressions, line=start_token.line, column=start_token.column
+        )
+
+    def parse_if_statement(self) -> IfStatement:
+        """Parse IF condition THEN ... [ELSE ...] END IF."""
+        start_token = self.expect(TokenType.IF)
+        condition = self.parse_expression()
+        self.expect(TokenType.THEN)
+
+        # Parse THEN body
+        then_body: List[Statement] = []
+        while not self.match(TokenType.ELSE, TokenType.END, TokenType.EOF):
+            then_body.append(self.parse_statement())
+
+        # Parse optional ELSE body
+        else_body: Optional[List[Statement]] = None
+        if self.match(TokenType.ELSE):
+            self.advance()
+            else_body = []
+            while not self.match(TokenType.END, TokenType.EOF):
+                else_body.append(self.parse_statement())
+
+        self.expect(TokenType.END)
+        self.expect(TokenType.IF)
+
+        return IfStatement(
+            condition=condition,
+            then_body=then_body,
+            else_body=else_body,
+            line=start_token.line,
+            column=start_token.column,
+        )
+
+    def parse_while_statement(self) -> WhileStatement:
+        """Parse WHILE condition ... END WHILE."""
+        start_token = self.expect(TokenType.WHILE)
+        condition = self.parse_expression()
+
+        body: List[Statement] = []
+        while not self.match(TokenType.END, TokenType.EOF):
+            body.append(self.parse_statement())
+
+        self.expect(TokenType.END)
+        self.expect(TokenType.WHILE)
+
+        return WhileStatement(
+            condition=condition,
+            body=body,
+            line=start_token.line,
+            column=start_token.column,
+        )
+
+    def parse_for_statement(self) -> ForStatement:
+        """Parse FOR variable = start TO end ... END FOR."""
+        start_token = self.expect(TokenType.FOR)
+        var_token = self.expect(TokenType.IDENTIFIER)
+        self.expect(TokenType.ASSIGN)
+        start_expr = self.parse_expression()
+        self.expect(TokenType.TO)
+        end_expr = self.parse_expression()
+
+        body: List[Statement] = []
+        while not self.match(TokenType.END, TokenType.EOF):
+            body.append(self.parse_statement())
+
+        self.expect(TokenType.END)
+        self.expect(TokenType.FOR)
+
+        return ForStatement(
+            variable=var_token.value,
+            start=start_expr,
+            end=end_expr,
+            body=body,
+            line=start_token.line,
+            column=start_token.column,
+        )
+
+    def parse_return_statement(self) -> ReturnStatement:
+        """Parse RETURN [expression]."""
+        start_token = self.expect(TokenType.RETURN)
+
+        # Check if there's an expression to return
+        expr = None
+        if not self.match(TokenType.NEWLINE, TokenType.EOF):
+            expr = self.parse_expression()
+
+        return ReturnStatement(
+            expression=expr, line=start_token.line, column=start_token.column
+        )
+
+    def parse_call_statement(self) -> CallStatement:
+        """Parse CALL function_name(args)."""
+        start_token = self.expect(TokenType.CALL)
+        func_token = self.expect(TokenType.IDENTIFIER)
+
+        arguments: List[Expression] = []
+        if self.match(TokenType.LPAREN):
+            self.advance()
+            if not self.match(TokenType.RPAREN):
+                arguments.append(self.parse_expression())
+                while self.match(TokenType.COMMA):
+                    self.advance()
+                    arguments.append(self.parse_expression())
+            self.expect(TokenType.RPAREN)
+
+        return CallStatement(
+            function=func_token.value,
+            arguments=arguments,
+            line=start_token.line,
+            column=start_token.column,
+        )
+
+    # ========== Expression Parsing (with precedence) ==========
+
+    def parse_expression(self) -> Expression:
+        """Parse an expression (entry point)."""
+        return self.parse_or_expression()
+
+    def parse_or_expression(self) -> Expression:
+        """Parse OR expressions (lowest precedence)."""
+        left = self.parse_and_expression()
+
+        while self.match(TokenType.OR):
+            op_token = self.current_token
+            self.advance()
+            right = self.parse_and_expression()
+            left = BinaryOp(
+                left=left,
+                operator="OR",
+                right=right,
+                line=op_token.line,
+                column=op_token.column,
+            )
+
+        return left
+
+    def parse_and_expression(self) -> Expression:
+        """Parse AND expressions."""
+        left = self.parse_comparison_expression()
+
+        while self.match(TokenType.AND):
+            op_token = self.current_token
+            self.advance()
+            right = self.parse_comparison_expression()
+            left = BinaryOp(
+                left=left,
+                operator="AND",
+                right=right,
+                line=op_token.line,
+                column=op_token.column,
+            )
+
+        return left
+
+    def parse_comparison_expression(self) -> Expression:
+        """Parse comparison expressions (==, <>, <, >, <=, >=)."""
+        left = self.parse_additive_expression()
+
+        if self.match(
+            TokenType.EQ,
+            TokenType.NE,
+            TokenType.LT,
+            TokenType.GT,
+            TokenType.LE,
+            TokenType.GE,
+        ):
+            op_token = self.current_token
+            op_map = {
+                TokenType.EQ: "==",
+                TokenType.NE: "<>",
+                TokenType.LT: "<",
+                TokenType.GT: ">",
+                TokenType.LE: "<=",
+                TokenType.GE: ">=",
+            }
+            self.advance()
+            right = self.parse_additive_expression()
+            return BinaryOp(
+                left=left,
+                operator=op_map[op_token.type],
+                right=right,
+                line=op_token.line,
+                column=op_token.column,
+            )
+
+        return left
+
+    def parse_additive_expression(self) -> Expression:
+        """Parse addition and subtraction."""
+        left = self.parse_multiplicative_expression()
+
+        while self.match(TokenType.PLUS, TokenType.MINUS):
+            op_token = self.current_token
+            op = "+" if op_token.type == TokenType.PLUS else "-"
+            self.advance()
+            right = self.parse_multiplicative_expression()
+            left = BinaryOp(
+                left=left,
+                operator=op,
+                right=right,
+                line=op_token.line,
+                column=op_token.column,
+            )
+
+        return left
+
+    def parse_multiplicative_expression(self) -> Expression:
+        """Parse multiplication and division."""
+        left = self.parse_unary_expression()
+
+        while self.match(TokenType.MULTIPLY, TokenType.DIVIDE):
+            op_token = self.current_token
+            op = "*" if op_token.type == TokenType.MULTIPLY else "/"
+            self.advance()
+            right = self.parse_unary_expression()
+            left = BinaryOp(
+                left=left,
+                operator=op,
+                right=right,
+                line=op_token.line,
+                column=op_token.column,
+            )
+
+        return left
+
+    def parse_unary_expression(self) -> Expression:
+        """Parse unary expressions (NOT, -, +)."""
+        if self.match(TokenType.NOT, TokenType.MINUS, TokenType.PLUS):
+            op_token = self.current_token
+            op_map = {
+                TokenType.NOT: "NOT",
+                TokenType.MINUS: "-",
+                TokenType.PLUS: "+",
+            }
+            self.advance()
+            operand = self.parse_unary_expression()
+            return UnaryOp(
+                operator=op_map[op_token.type],
+                operand=operand,
+                line=op_token.line,
+                column=op_token.column,
+            )
+
+        return self.parse_primary_expression()
+
+    def parse_primary_expression(self) -> Expression:
+        """Parse primary expressions.
+
+        Handles literals, variables, function calls, and parentheses.
+        """
+        # Integer literal
+        if self.match(TokenType.INTEGER):
+            token = self.current_token
+            self.advance()
+            return Literal(
+                value=token.value,
+                type_name="INTEGER",
+                line=token.line,
+                column=token.column,
+            )
+
+        # Float literal
+        if self.match(TokenType.FLOAT):
+            token = self.current_token
+            self.advance()
+            return Literal(
+                value=token.value,
+                type_name="FLOAT",
+                line=token.line,
+                column=token.column,
+            )
+
+        # String literal
+        if self.match(TokenType.STRING):
+            token = self.current_token
+            self.advance()
+            return Literal(
+                value=token.value,
+                type_name="STRING",
+                line=token.line,
+                column=token.column,
+            )
+
+        # Variable or function call
+        if self.match(TokenType.IDENTIFIER):
+            token = self.current_token
+            self.advance()
+
+            # Function call
+            if self.match(TokenType.LPAREN):
+                self.advance()
+                arguments: List[Expression] = []
+                if not self.match(TokenType.RPAREN):
+                    arguments.append(self.parse_expression())
+                    while self.match(TokenType.COMMA):
+                        self.advance()
+                        arguments.append(self.parse_expression())
+                self.expect(TokenType.RPAREN)
+
+                return FunctionCall(
+                    name=token.value,
+                    arguments=arguments,
+                    line=token.line,
+                    column=token.column,
+                )
+
+            # Variable
+            return Variable(name=token.value, line=token.line, column=token.column)
+
+        # Parenthesized expression
+        if self.match(TokenType.LPAREN):
+            self.advance()
+            expr = self.parse_expression()
+            self.expect(TokenType.RPAREN)
+            return expr
+
+        raise self.error(
+            ("Unexpected token in expression: " f"{self.current_token.type.name}")
+        )
