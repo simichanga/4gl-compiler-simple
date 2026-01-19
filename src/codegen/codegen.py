@@ -1,0 +1,729 @@
+# src/codegen/codegen.py
+"""
+LLVM-based Code Generator for Informix 4GL
+
+Uses LLVMlite to generate LLVM IR from AST.
+Provides both JIT compilation and static compilation to object files.
+"""
+
+import llvmlite.ir as ir
+import llvmlite.binding as llvm
+from typing import Dict, List, Optional, Any, Union
+from dataclasses import dataclass
+
+# Initialize LLVM targets
+try:
+    # In newer versions of llvmlite, initialization is automatic
+    # But we still try to initialize for compatibility
+    if hasattr(llvm, 'initialize'):
+        llvm.initialize()
+    if hasattr(llvm, 'initialize_native_target'):
+        llvm.initialize_native_target()
+    if hasattr(llvm, 'initialize_native_asmprinter'):
+        llvm.initialize_native_asmprinter()
+except Exception:
+    pass  # If this fails, we'll fall back to generic settings
+
+from parser.ast_nodes import (
+    Program, MainBlock, FunctionDef, VariableDecl, 
+    LetStatement, DisplayStatement, IfStatement, WhileStatement,
+    ForStatement, ReturnStatement, CallStatement,
+    BinaryOp, UnaryOp, Literal, Variable, FunctionCall
+)
+
+
+class CodeGenerator:
+    """LLVM-based code generator for 4GL AST."""
+    
+    def __init__(self, module_name: str = "main"):
+        # Create module and builder - no initialization needed in newer llvmlite
+        self.module = ir.Module(module_name)
+        
+        # Set target triple and data layout
+        try:
+            target = llvm.Target.from_default_triple()
+            target_machine = target.create_target_machine()
+            self.module.triple = target_machine.triple
+            self.module.data_layout = str(target_machine.target_data)
+        except Exception:
+            # Fallback to platform-specific settings
+            import platform
+            system = platform.system().lower()
+            machine = platform.machine().lower()
+            
+            # Set appropriate target triple based on platform
+            if system == 'windows' and machine in ('amd64', 'x86_64'):
+                self.module.triple = "x86_64-pc-windows-msvc"
+            elif system == 'linux' and machine in ('amd64', 'x86_64'):
+                self.module.triple = "x86_64-unknown-linux-gnu"
+            elif system == 'darwin' and machine in ('amd64', 'x86_64'):
+                self.module.triple = "x86_64-apple-darwin"
+            elif system == 'darwin' and 'arm' in machine:
+                self.module.triple = "aarch64-apple-darwin"
+            else:
+                # Generic fallback
+                self.module.triple = "unknown-unknown-unknown"
+            
+            # Standard data layout for x86_64
+            self.module.data_layout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+        
+        self.builder: Optional[ir.IRBuilder] = None
+        
+        # Symbol tables
+        self.globals: Dict[str, ir.GlobalVariable] = {}
+        self.locals: Dict[str, ir.Value] = {}
+        self.functions: Dict[str, ir.Function] = {}
+        
+        # Type mappings
+        self.type_map: Dict[str, ir.Type] = {
+            'INTEGER': ir.IntType(32),
+            'SMALLINT': ir.IntType(16),
+            'FLOAT': ir.DoubleType(),
+            'CHAR': ir.IntType(8),
+            'STRING': ir.PointerType(ir.IntType(8)),
+            'DATE': ir.IntType(64),
+            'VOID': ir.VoidType()
+        }
+        
+        # Runtime function declarations
+        self._declare_runtime_functions()
+        
+        # Add a flag to control runtime implementation inclusion
+        self.include_runtime_impl = False
+    
+    def _declare_runtime_functions(self) -> None:
+        """Declare essential runtime functions (printf, malloc, etc.)."""
+        
+        # printf declaration
+        printf_type = ir.FunctionType(
+            ir.IntType(32),
+            [ir.PointerType(ir.IntType(8))],
+            var_arg=True
+        )
+        self.printf = ir.Function(self.module, printf_type, 'printf')
+        
+        # malloc declaration
+        malloc_type = ir.FunctionType(
+            ir.PointerType(ir.IntType(8)),
+            [ir.IntType(64)]
+        )
+        self.malloc = ir.Function(self.module, malloc_type, 'malloc')
+        
+        # free declaration
+        free_type = ir.FunctionType(
+            ir.VoidType(),
+            [ir.PointerType(ir.IntType(8))]
+        )
+        self.free = ir.Function(self.module, free_type, 'free')
+        
+        # 4GL-specific runtime functions
+        self._declare_4gl_runtime()
+    
+    def _declare_4gl_runtime(self) -> None:
+        """Declare 4GL-specific runtime support functions."""
+        
+        # display_integer(i32) -> void
+        display_int_type = ir.FunctionType(
+            ir.VoidType(),
+            [ir.IntType(32)]
+        )
+        self.display_int = ir.Function(self.module, display_int_type, 'display_integer')
+        
+        # display_float(double) -> void
+        display_float_type = ir.FunctionType(
+            ir.VoidType(),
+            [ir.DoubleType()]
+        )
+        self.display_float = ir.Function(self.module, display_float_type, 'display_float')
+        
+        # display_string(i8*) -> void
+        display_str_type = ir.FunctionType(
+            ir.VoidType(),
+            [ir.PointerType(ir.IntType(8))]
+        )
+        self.display_str = ir.Function(self.module, display_str_type, 'display_string')
+        
+        # newline() -> void
+        newline_type = ir.FunctionType(ir.VoidType(), [])
+        self.newline = ir.Function(self.module, newline_type, 'newline')
+    
+    def generate_code(self, program: Program) -> ir.Module:
+        """Generate LLVM IR for the entire program."""
+        
+        # Generate all function definitions first
+        for definition in program.definitions:
+            if isinstance(definition, FunctionDef):
+                self._generate_function_def(definition)
+        
+        # Generate main block
+        if program.main:
+            self._generate_main_block(program.main)
+        
+        # Optionally include runtime implementations for standalone testing
+        if self.include_runtime_impl:
+            self._implement_runtime_functions()
+        
+        return self.module
+    
+    def _generate_main_block(self, main_block: MainBlock) -> None:
+        """Generate main function from MAIN block."""
+        
+        # Create main function
+        main_type = ir.FunctionType(ir.IntType(32), [])
+        main_func = ir.Function(self.module, main_type, "main")
+        
+        # Create entry block
+        entry_block = main_func.append_basic_block("entry")
+        self.builder = ir.IRBuilder(entry_block)
+        
+        # Allocate space for local variables
+        self.locals = {}
+        for local_var in main_block.locals:
+            self._allocate_variable(local_var)
+        
+        # Generate main body
+        for statement in main_block.body:
+            self._generate_statement(statement)
+        
+        # Return 0 (success)
+        self.builder.ret(ir.Constant(ir.IntType(32), 0))
+    
+    def _generate_function_def(self, func_def: FunctionDef) -> None:
+        """Generate LLVM function from function definition."""
+        
+        # Map parameter types
+        param_types = []
+        for param in func_def.params:
+            llvm_type = self._get_llvm_type(param.type_name, param.size)
+            param_types.append(llvm_type)
+        
+        # Determine return type (void for now, can be enhanced later)
+        return_type = ir.VoidType()
+        
+        # Create function
+        func_type = ir.FunctionType(return_type, param_types)
+        function = ir.Function(self.module, func_type, func_def.name)
+        self.functions[func_def.name] = function
+        
+        # Create entry block
+        entry_block = function.append_basic_block("entry")
+        self.builder = ir.IRBuilder(entry_block)
+        
+        # Store parameters as local variables
+        self.locals = {}
+        for i, (param, arg) in enumerate(zip(func_def.params, function.args)):
+            param_var = self._allocate_variable(param)
+            self.builder.store(arg, param_var)
+            self.locals[param.name] = param_var
+        
+        # Allocate local variables
+        for local_var in func_def.locals:
+            self._allocate_variable(local_var)
+        
+        # Generate function body
+        for statement in func_def.body:
+            self._generate_statement(statement)
+        
+        # Add return if not present
+        if not self.builder.block.is_terminated:
+            self.builder.ret_void()
+    
+    def _generate_statement(self, statement) -> None:
+        """Generate code for a statement."""
+        
+        if isinstance(statement, LetStatement):
+            self._generate_let_statement(statement)
+        elif isinstance(statement, DisplayStatement):
+            self._generate_display_statement(statement)
+        elif isinstance(statement, IfStatement):
+            self._generate_if_statement(statement)
+        elif isinstance(statement, WhileStatement):
+            self._generate_while_statement(statement)
+        elif isinstance(statement, ForStatement):
+            self._generate_for_statement(statement)
+        elif isinstance(statement, ReturnStatement):
+            self._generate_return_statement(statement)
+        elif isinstance(statement, CallStatement):
+            self._generate_call_statement(statement)
+        else:
+            raise NotImplementedError(f"Statement type {type(statement)} not implemented")
+    
+    def _generate_let_statement(self, stmt: LetStatement) -> None:
+        """Generate code for LET statement (variable assignment)."""
+        
+        # Evaluate the expression
+        value = self._generate_expression(stmt.expression)
+        
+        # Get or create the variable
+        if stmt.variable in self.locals:
+            var_ptr = self.locals[stmt.variable]
+        else:
+            # Create a global variable
+            # For now, assume it's integer - in real implementation, infer type from expression
+            var_ptr = ir.GlobalVariable(
+                self.module, 
+                ir.IntType(32), 
+                stmt.variable
+            )
+            var_ptr.initializer = ir.Constant(ir.IntType(32), 0)
+            self.globals[stmt.variable] = var_ptr
+        
+        # Store the value
+        self.builder.store(value, var_ptr)
+    
+    def _generate_display_statement(self, stmt: DisplayStatement) -> None:
+        """Generate code for DISPLAY statement."""
+        
+        for expr in stmt.expressions:
+            value = self._generate_expression(expr)
+            self._generate_display_value(value, expr)
+        
+        # Add newline after display
+        self.builder.call(self.newline, [])
+    
+    def _generate_display_value(self, value: ir.Value, expr) -> None:
+        """Generate code to display a value using appropriate runtime function."""
+        
+        if isinstance(expr, Literal):
+            if expr.type_name == "INTEGER":
+                self.builder.call(self.display_int, [value])
+            elif expr.type_name == "FLOAT":
+                self.builder.call(self.display_float, [value])
+            elif expr.type_name == "STRING":
+                # Create global string constant
+                str_val = expr.value.strip('"\'')  # Remove quotes
+                const_str = ir.Constant(
+                    ir.ArrayType(ir.IntType(8), len(str_val) + 1),
+                    bytearray(str_val.encode('utf-8') + b'\x00')
+                )
+                global_str = ir.GlobalVariable(
+                    self.module, 
+                    const_str.type, 
+                    f"str.{hash(str_val)}"
+                )
+                global_str.linkage = 'internal'
+                global_str.global_constant = True
+                global_str.initializer = const_str
+                
+                # Get pointer to string
+                str_ptr = self.builder.bitcast(global_str, ir.PointerType(ir.IntType(8)))
+                self.builder.call(self.display_str, [str_ptr])
+        else:
+            # For variables, we need to determine type at runtime
+            # For prototyping, assume integer
+            self.builder.call(self.display_int, [value])
+    
+    def _generate_if_statement(self, stmt: IfStatement) -> None:
+        """Generate code for IF statement."""
+        
+        # Evaluate condition
+        cond_value = self._generate_expression(stmt.condition)
+        
+        # Create basic blocks
+        then_block = self.builder.append_basic_block("then")
+        else_block = self.builder.append_basic_block("else")
+        merge_block = self.builder.append_basic_block("ifmerge")
+        
+        # Branch based on condition
+        self.builder.cbranch(cond_value, then_block, else_block)
+        
+        # Generate then block
+        self.builder.position_at_end(then_block)
+        for then_stmt in stmt.then_body:
+            self._generate_statement(then_stmt)
+        self.builder.branch(merge_block)
+        
+        # Generate else block
+        self.builder.position_at_end(else_block)
+        if stmt.else_body:
+            for else_stmt in stmt.else_body:
+                self._generate_statement(else_stmt)
+        self.builder.branch(merge_block)
+        
+        # Continue from merge block
+        self.builder.position_at_end(merge_block)
+    
+    def _generate_while_statement(self, stmt: WhileStatement) -> None:
+        """Generate code for WHILE statement."""
+        
+        # Create basic blocks
+        cond_block = self.builder.append_basic_block("while_cond")
+        body_block = self.builder.append_basic_block("while_body")
+        exit_block = self.builder.append_basic_block("while_exit")
+        
+        # Branch to condition block
+        self.builder.branch(cond_block)
+        
+        # Condition block
+        self.builder.position_at_end(cond_block)
+        cond_value = self._generate_expression(stmt.condition)
+        self.builder.cbranch(cond_value, body_block, exit_block)
+        
+        # Body block
+        self.builder.position_at_end(body_block)
+        for body_stmt in stmt.body:
+            self._generate_statement(body_stmt)
+        self.builder.branch(cond_block)  # Loop back to condition
+        
+        # Exit block
+        self.builder.position_at_end(exit_block)
+    
+    def _generate_for_statement(self, stmt: ForStatement) -> None:
+        """Generate code for FOR statement."""
+        
+        # Allocate loop variable if not exists
+        if stmt.variable not in self.locals:
+            var_ptr = self._allocate_variable(VariableDecl(stmt.variable, "INTEGER"))
+        else:
+            var_ptr = self.locals[stmt.variable]
+        
+        # Evaluate start and end values
+        start_val = self._generate_expression(stmt.start)
+        end_val = self._generate_expression(stmt.end)
+        
+        # Store start value
+        self.builder.store(start_val, var_ptr)
+        
+        # Create basic blocks
+        cond_block = self.builder.append_basic_block("for_cond")
+        body_block = self.builder.append_basic_block("for_body")
+        inc_block = self.builder.append_basic_block("for_inc")
+        exit_block = self.builder.append_basic_block("for_exit")
+        
+        # Branch to condition block
+        self.builder.branch(cond_block)
+        
+        # Condition block
+        self.builder.position_at_end(cond_block)
+        current_val = self.builder.load(var_ptr)
+        cond_value = self.builder.icmp_signed('<=', current_val, end_val)
+        self.builder.cbranch(cond_value, body_block, exit_block)
+        
+        # Body block
+        self.builder.position_at_end(body_block)
+        for body_stmt in stmt.body:
+            self._generate_statement(body_stmt)
+        self.builder.branch(inc_block)
+        
+        # Increment block
+        self.builder.position_at_end(inc_block)
+        current_val = self.builder.load(var_ptr)
+        next_val = self.builder.add(current_val, ir.Constant(ir.IntType(32), 1))
+        self.builder.store(next_val, var_ptr)
+        self.builder.branch(cond_block)
+        
+        # Exit block
+        self.builder.position_at_end(exit_block)
+    
+    def _generate_return_statement(self, stmt: ReturnStatement) -> None:
+        """Generate code for RETURN statement."""
+        
+        if stmt.expression:
+            ret_value = self._generate_expression(stmt.expression)
+            self.builder.ret(ret_value)
+        else:
+            self.builder.ret_void()
+    
+    def _generate_call_statement(self, stmt: CallStatement) -> None:
+        """Generate code for CALL statement."""
+        
+        self._generate_function_call(stmt.function, stmt.arguments)
+    
+    def _generate_expression(self, expr) -> ir.Value:
+        """Generate code for an expression and return the value."""
+        
+        if isinstance(expr, BinaryOp):
+            return self._generate_binary_op(expr)
+        elif isinstance(expr, UnaryOp):
+            return self._generate_unary_op(expr)
+        elif isinstance(expr, Literal):
+            return self._generate_literal(expr)
+        elif isinstance(expr, Variable):
+            return self._generate_variable_access(expr)
+        elif isinstance(expr, FunctionCall):
+            return self._generate_function_call(expr.name, expr.arguments)
+        else:
+            raise NotImplementedError(f"Expression type {type(expr)} not implemented")
+    
+    def _generate_binary_op(self, expr: BinaryOp) -> ir.Value:
+        """Generate code for binary operation."""
+        
+        left = self._generate_expression(expr.left)
+        right = self._generate_expression(expr.right)
+        
+        # For prototyping, assume integer operations
+        if expr.operator in ['+', '-', '*', '/']:
+            if expr.operator == '+':
+                return self.builder.add(left, right)
+            elif expr.operator == '-':
+                return self.builder.sub(left, right)
+            elif expr.operator == '*':
+                return self.builder.mul(left, right)
+            elif expr.operator == '/':
+                return self.builder.sdiv(left, right)
+        elif expr.operator in ['<', '>', '<=', '>=', '==', '<>']:
+            op_map = {
+                '<': ' < ', '>': ' > ', '<=': '<=', '>=': '>=',
+                '==': '==', '<>': '!='
+            }
+            return self.builder.icmp_signed(op_map[expr.operator], left, right)
+        elif expr.operator in ['AND', 'OR']:
+            # Convert to i1 for logical operations
+            left_bool = self.builder.icmp_signed('!=', left, ir.Constant(ir.IntType(32), 0))
+            right_bool = self.builder.icmp_signed('!=', right, ir.Constant(ir.IntType(32), 0))
+            
+            if expr.operator == 'AND':
+                result = self.builder.and_(left_bool, right_bool)
+            else:  # OR
+                result = self.builder.or_(left_bool, right_bool)
+            
+            # Convert back to i32
+            return self.builder.zext(result, ir.IntType(32))
+        
+        raise NotImplementedError(f"Binary operator {expr.operator} not implemented")
+    
+    def _generate_unary_op(self, expr: UnaryOp) -> ir.Value:
+        """Generate code for unary operation."""
+        
+        operand = self._generate_expression(expr.operand)
+        
+        if expr.operator == '-':
+            return self.builder.neg(operand)
+        elif expr.operator == 'NOT':
+            # Convert to boolean, negate, convert back
+            bool_val = self.builder.icmp_signed('!=', operand, ir.Constant(ir.IntType(32), 0))
+            not_val = self.builder.not_(bool_val)
+            return self.builder.zext(not_val, ir.IntType(32))
+        elif expr.operator == '+':
+            return operand  # Unary plus is a no-op
+        
+        raise NotImplementedError(f"Unary operator {expr.operator} not implemented")
+    
+    def _generate_literal(self, expr: Literal) -> ir.Value:
+        """Generate code for literal value."""
+        
+        if expr.type_name == "INTEGER":
+            return ir.Constant(ir.IntType(32), int(expr.value))
+        elif expr.type_name == "FLOAT":
+            return ir.Constant(ir.DoubleType(), float(expr.value))
+        elif expr.type_name == "STRING":
+            # For now, return string length as integer
+            str_content = expr.value.strip('"\'')
+            return ir.Constant(ir.IntType(32), len(str_content))
+        else:
+            # Default to integer 0
+            return ir.Constant(ir.IntType(32), 0)
+    
+    def _generate_variable_access(self, expr: Variable) -> ir.Value:
+        """Generate code for variable access."""
+        
+        if expr.name in self.locals:
+            var_ptr = self.locals[expr.name]
+            return self.builder.load(var_ptr)
+        elif expr.name in self.globals:
+            var_ptr = self.globals[expr.name]
+            return self.builder.load(var_ptr)
+        else:
+            # Undefined variable - return 0 for prototyping
+            return ir.Constant(ir.IntType(32), 0)
+    
+    def _generate_function_call(self, func_name: str, arguments: List) -> ir.Value:
+        """Generate code for function call."""
+        
+        if func_name in self.functions:
+            func = self.functions[func_name]
+            arg_values = [self._generate_expression(arg) for arg in arguments]
+            return self.builder.call(func, arg_values)
+        else:
+            # Call to undefined function - for prototyping, return 0
+            return ir.Constant(ir.IntType(32), 0)
+    
+    def _allocate_variable(self, var_decl: VariableDecl) -> ir.Value:
+        """Allocate memory for a variable."""
+        
+        llvm_type = self._get_llvm_type(var_decl.type_name, var_decl.size)
+        ptr = self.builder.alloca(llvm_type, name=var_decl.name)
+        self.locals[var_decl.name] = ptr
+        
+        # Initialize with default value
+        if var_decl.type_name in ['INTEGER', 'SMALLINT']:
+            init_val = ir.Constant(llvm_type, 0)
+        elif var_decl.type_name == 'FLOAT':
+            init_val = ir.Constant(llvm_type, 0.0)
+        elif var_decl.type_name == 'CHAR':
+            init_val = ir.Constant(llvm_type, 0)
+        else:
+            init_val = ir.Constant(llvm_type, 0)
+        
+        self.builder.store(init_val, ptr)
+        return ptr
+    
+    def _get_llvm_type(self, type_name: str, size: Optional[int] = None) -> ir.Type:
+        """Map 4GL type to LLVM type."""
+        
+        if type_name in self.type_map:
+            base_type = self.type_map[type_name]
+            if type_name == 'CHAR' and size:
+                return ir.ArrayType(base_type, size)
+            return base_type
+        
+        # Default to i32 for unknown types
+        return ir.IntType(32)
+    
+    def _implement_runtime_functions(self) -> None:
+        """Implement runtime functions for standalone testing."""
+        
+        # Implement display_string function
+        display_str_impl = self.module.get_global('display_string')
+        if display_str_impl.is_declaration:
+            block = display_str_impl.append_basic_block('entry')
+            builder = ir.IRBuilder(block)
+            
+            # Get the string parameter
+            str_ptr = display_str_impl.args[0]
+            
+            # Call printf with "%s" format string
+            fmt_str = ir.Constant(
+                ir.ArrayType(ir.IntType(8), 3),
+                bytearray(b'%s\00')
+            )
+            fmt_global = ir.GlobalVariable(self.module, fmt_str.type, name="fmt_str")
+            fmt_global.linkage = 'internal'
+            fmt_global.global_constant = True
+            fmt_global.initializer = fmt_str
+            
+            fmt_ptr = builder.bitcast(fmt_global, ir.PointerType(ir.IntType(8)))
+            builder.call(self.printf, [fmt_ptr, str_ptr])
+            builder.ret_void()
+        
+        # Implement newline function
+        newline_impl = self.module.get_global('newline')
+        if newline_impl.is_declaration:
+            block = newline_impl.append_basic_block('entry')
+            builder = ir.IRBuilder(block)
+            
+            # Call printf with "\n" format string
+            fmt_str = ir.Constant(
+                ir.ArrayType(ir.IntType(8), 2),
+                bytearray(b'\n\00')
+            )
+            fmt_global = ir.GlobalVariable(self.module, fmt_str.type, name="fmt_newline")
+            fmt_global.linkage = 'internal'
+            fmt_global.global_constant = True
+            fmt_global.initializer = fmt_str
+            
+            fmt_ptr = builder.bitcast(fmt_global, ir.PointerType(ir.IntType(8)))
+            builder.call(self.printf, [fmt_ptr])
+            builder.ret_void()
+
+class CompilationEngine:
+    """Handles the complete compilation pipeline from source to executable."""
+    
+    def __init__(self):
+        # Initialize LLVM targets
+        try:
+            # In newer versions of llvmlite, initialization is automatic
+            # But we still try to initialize for compatibility
+            if hasattr(llvm, 'initialize'):
+                llvm.initialize()
+            if hasattr(llvm, 'initialize_native_target'):
+                llvm.initialize_native_target()
+            if hasattr(llvm, 'initialize_native_asmprinter'):
+                llvm.initialize_native_asmprinter()
+        except Exception:
+            pass  # If this fails, we'll fall back to generic settings
+        
+        self.target_machine = None
+        self._setup_target()
+    
+    def _setup_target(self) -> None:
+        """Setup LLVM target machine."""
+        try:
+            target = llvm.Target.from_default_triple()
+            self.target_machine = target.create_target_machine()
+        except Exception as e:
+            print(f"Warning: Could not setup target machine: {e}")
+            print("Falling back to basic IR generation without native target")
+            self.target_machine = None
+    
+    def compile_to_object(self, ir_string: str, output_file: str) -> None:
+        """Compile LLVM IR to object file."""
+        try:
+            if self.target_machine is None:
+                raise RuntimeError("No target machine available")
+                
+            # Parse IR
+            mod = llvm.parse_assembly(ir_string)
+            mod.verify()
+            
+            # Optimize
+            pmb = llvm.create_pass_manager_builder()
+            pmb.opt_level = 2
+            pm = llvm.create_module_pass_manager()
+            pmb.populate(pm)
+            pm.run(mod)
+            
+            # Generate object code
+            obj_data = self.target_machine.emit_object(mod)
+            
+            with open(output_file, 'wb') as f:
+                f.write(obj_data)
+                
+            print(f"✅ Object file generated: {output_file}")
+                
+        except Exception as e:
+            print(f"❌ Error compiling to object: {e}")
+            print("Falling back to LLVM IR only")
+            # Fallback: write IR file instead
+            ir_file = output_file.replace('.o', '.ll')
+            with open(ir_file, 'w') as f:
+                f.write(ir_string)
+            print(f"📄 LLVM IR written to: {ir_file}")
+            raise
+    
+    def compile_to_executable(self, ir_string: str, output_file: str, build_type: str = 'debug') -> None:
+        """
+        Compile LLVM IR to executable.
+        
+        Args:
+            ir_string: LLVM IR code
+            output_file: Output executable path  
+            build_type: Build type ('debug' or 'release') - now accepts this parameter
+        """
+        from runtime.build import RuntimeBuilder
+        import subprocess
+        from pathlib import Path
+        
+        try:
+            # Step 1: Get runtime
+            builder = RuntimeBuilder()
+            runtime_obj = builder.compile_runtime()
+            
+            # Step 2: Save IR to temporary file
+            temp_ir = Path(output_file).with_suffix('.temp.ll')
+            with open(temp_ir, 'w') as f:
+                f.write(ir_string)
+            
+            # Step 3: Use GCC to compile LLVM IR + runtime
+            cmd = ['gcc', str(temp_ir), str(runtime_obj), '-o', output_file]
+            
+            print(f"Linking with GCC: {' '.join(cmd)}")
+            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            
+            # Cleanup
+            temp_ir.unlink()
+            
+            print(f"✅ Executable generated: {output_file}")
+            
+        except subprocess.CalledProcessError as e:
+            print(f"❌ Linking failed: {e.stderr}")
+            # Keep the IR file for debugging
+            print(f"📄 LLVM IR saved for debugging: {temp_ir}")
+            raise
+        except Exception as e:
+            print(f"❌ Failed to create executable: {e}")
+            # Save IR as fallback
+            ir_file = Path(output_file).with_suffix('.ll')
+            with open(ir_file, 'w') as f:
+                f.write(ir_string)
+            print(f"📄 LLVM IR saved as fallback: {ir_file}")

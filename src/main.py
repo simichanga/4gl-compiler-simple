@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Optional, List, Dict, Any, Union
 from dataclasses import is_dataclass, asdict
 
+
 # Add src directory to Python path for module imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -21,7 +22,7 @@ from lexer.lexer import Lexer
 from lexer.tokens import Token, TokenType
 from parser.parser import Parser
 from parser.ast_nodes import Program, ASTNode
-
+from codegen.codegen import CodeGenerator, CompilationEngine
 
 class JSONEncoder(json.JSONEncoder):
     """Custom JSON encoder for AST nodes and tokens."""
@@ -90,6 +91,32 @@ class Compiler:
             
         return result
     
+    def compile_to_ir(self, source_code: str, standalone: bool = False) -> str:
+        """Compile source code to LLVM IR.
+        
+        Args:
+            source_code: The 4GL source code
+            standalone: If True, include runtime implementations in IR for standalone testing.
+                       If False (default), only declare runtime functions (for linking with C runtime).
+        """
+        from lexer.lexer import Lexer
+        from parser.parser import Parser
+        
+        # Lexical analysis
+        lexer = Lexer(source_code)
+        tokens = lexer.tokenize()
+        
+        # Syntax analysis  
+        parser = Parser(tokens)
+        ast = parser.parse()
+        
+        # Code generation
+        codegen = CodeGenerator()
+        codegen.include_runtime_impl = standalone  # Only include runtime impl for standalone testing
+        module = codegen.generate_code(ast)
+        
+        return str(module)
+    
     def lexical_analysis(self, source_code: str) -> List[Token]:
         """Perform lexical analysis on source code."""
         self.lexer = Lexer(source_code)
@@ -150,6 +177,21 @@ class FileProcessor:
         
         with open(path, 'w', encoding='utf-8') as file:
             file.write(data)
+
+    @staticmethod
+    def write_output(data: str, output_path: str) -> None:
+        """
+        Write any data to file.
+        
+        Args:
+            data: Data to write
+            output_path: Path to output file
+        """
+        path = Path(output_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        
+        with open(path, 'w', encoding='utf-8') as file:
+            file.write(data)
     
     @staticmethod
     def ensure_output_directory(source_file: str, output_dir: str = "output") -> Path:
@@ -182,6 +224,7 @@ Examples:
   python main.py program.4gl --dump-tokens      # Dump tokens to JSON
   python main.py program.4gl --dump-ast         # Dump AST to JSON
   python main.py program.4gl --dump-all         # Dump both tokens and AST
+  python main.py program.4gl --compile          # Compile to LLVM IR
   python main.py program.4gl --output-dir build # Specify output directory
   python main.py program.4gl --verbose          # Detailed output
             """
@@ -214,10 +257,35 @@ Examples:
         )
         
         self.parser.add_argument(
+            '--compile', '-c',
+            action='store_true',
+            help='Compile to LLVM IR or object code'
+        )
+
+        self.parser.add_argument(
+            '--target',
+            choices=['ir', 'object', 'executable'],
+            default='ir',
+            help='Compilation target (default: ir)'
+        )
+
+        self.parser.add_argument(
+            '--output-file', '-o',
+            type=str,
+            help='Output file for compiled code'
+        )
+        
+        self.parser.add_argument(
             '--output-dir', '-d',
             type=str,
             default='output',
             help='Output directory for dump files (default: output)'
+        )
+        
+        self.parser.add_argument(
+            '--standalone',
+            action='store_true',
+            help='Generate standalone IR with runtime implementations (for testing without C runtime)'
         )
         
         self.parser.add_argument(
@@ -256,12 +324,13 @@ def main():
         cli.print_version()
         return 0
     
-    # Determine what to dump
+    # Determine what to do
     dump_tokens = args.dump_tokens or args.dump_all
     dump_ast = args.dump_ast or args.dump_all
+    compile_code = args.compile
     
-    if not (dump_tokens or dump_ast):
-        print("No dump options specified. Use --dump-tokens, --dump-ast, or --dump-all")
+    if not (dump_tokens or dump_ast or compile_code):
+        print("No action specified. Use --dump-tokens, --dump-ast, --dump-all, or --compile")
         cli.print_help()
         return 1
     
@@ -289,41 +358,77 @@ def main():
         if args.verbose:
             print(f"Output directory: {output_base}")
         
-        # Compile the source code
-        if args.verbose:
-            print("Starting compilation...")
-        
-        result = compiler.compile(source_code)
-        
-        # Dump tokens to JSON if requested
-        if dump_tokens and result['tokens']:
-            tokens_json = compiler.export_tokens_json(result['tokens'])
-            tokens_file = output_base / "tokens.json"
-            file_processor.write_json(tokens_json, str(tokens_file))
-            
+        # Run compilation pipeline if we need tokens, AST, or both
+        result = None
+        if dump_tokens or dump_ast:
             if args.verbose:
-                print(f"Tokens dumped to: {tokens_file}")
-                print(f"Number of tokens: {len(result['tokens'])}")
-        
-        # Dump AST to JSON if requested
-        if dump_ast and result['ast']:
-            ast_json = compiler.export_ast_json(result['ast'])
-            ast_file = output_base / "ast.json"
-            file_processor.write_json(ast_json, str(ast_file))
+                print("Starting compilation pipeline...")
             
+            result = compiler.compile(source_code)
+            
+            # Dump tokens to JSON if requested
+            if dump_tokens and result['tokens']:
+                tokens_json = compiler.export_tokens_json(result['tokens'])
+                tokens_file = output_base / "tokens.json"
+                file_processor.write_json(tokens_json, str(tokens_file))
+                
+                if args.verbose:
+                    print(f"Tokens dumped to: {tokens_file}")
+                    print(f"Number of tokens: {len(result['tokens'])}")
+            
+            # Dump AST to JSON if requested
+            if dump_ast and result['ast']:
+                ast_json = compiler.export_ast_json(result['ast'])
+                ast_file = output_base / "ast.json"
+                file_processor.write_json(ast_json, str(ast_file))
+                
+                if args.verbose:
+                    print(f"AST dumped to: {ast_file}")
+                    print("AST is ready for visualization with JSONCrack or similar tools")
+        
+        # Handle code generation if requested
+        if compile_code:
             if args.verbose:
-                print(f"AST dumped to: {ast_file}")
-                print("AST is ready for visualization with JSONCrack or similar tools")
+                print("Generating LLVM IR...")
+            
+            # Use standalone mode if explicitly requested, otherwise generate linkable IR
+            standalone = getattr(args, 'standalone', False)
+            ir_code = compiler.compile_to_ir(source_code, standalone=standalone)
+            
+            # Create compiler engine
+            engine = CompilationEngine()
+            
+            if args.target == 'ir':
+                output_file = args.output_file or str(output_base / "output.ll")
+                file_processor.write_output(ir_code, output_file)
+                if args.verbose:
+                    print(f"LLVM IR written to: {output_file}")
+            
+            elif args.target == 'object':
+                # For object files, we might need a different approach
+                print("Object file generation not yet implemented with GCC fallback")
+                # Fallback to IR
+                output_file = args.output_file or str(output_base / "output.ll")
+                file_processor.write_output(ir_code, output_file)
+                print(f"LLVM IR written to: {output_file}")
+            
+            elif args.target == 'executable':
+                output_file = args.output_file or str(output_base / "output")
+                build_type = 'debug'  # You can make this configurable
+                
+                # This should now work with 3 arguments
+                engine.compile_to_executable(ir_code, output_file, build_type)
         
         # Print compilation summary
-        if args.verbose:
+        if args.verbose and result:
             print("\n" + "="*50)
             print("COMPILATION SUMMARY")
             print("="*50)
             print(f"Source file: {args.source_file}")
-            print(f"Tokens generated: {len(result['tokens'])}")
-            print(f"AST generated: {result['ast'] is not None}")
-            print(f"Success: {result['success']}")
+            if result['tokens']:
+                print(f"Tokens generated: {len(result['tokens'])}")
+            print(f"AST generated: {result['ast'] is not None if result else 'N/A'}")
+            print(f"Success: {result['success'] if result else 'N/A'}")
             
             if dump_tokens:
                 print(f"Tokens JSON: {output_base / 'tokens.json'}")
@@ -331,7 +436,7 @@ def main():
                 print(f"AST JSON: {output_base / 'ast.json'}")
         
         # Print errors if any
-        if result['errors']:
+        if result and result['errors']:
             print("\n" + "!"*50)
             print("COMPILATION ERRORS")
             print("!"*50)

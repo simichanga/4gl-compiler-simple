@@ -1,0 +1,74 @@
+services:
+  # Generate LLVM IR only (no native compilation)
+  ir:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: 4gl-compiler:latest
+    volumes:
+      - ./test_cases:/app/test_cases:ro
+      - ./output:/app/output
+      - ./src:/app/src:ro
+    working_dir: /app
+    entrypoint: ["python", "src/main.py"]
+    # Usage: docker-compose run ir test_cases/output.4gl --compile
+
+  # Full compilation pipeline: 4GL -> IR -> Executable
+  compile:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: 4gl-compiler:latest
+    volumes:
+      - ./test_cases:/app/test_cases:ro
+      - ./output:/app/output
+      - ./src:/app/src:ro
+      - ./scripts:/app/scripts:ro
+    working_dir: /app
+    entrypoint: ["/app/scripts/compile.sh"]
+    # Usage: docker-compose run compile test_cases/output.4gl
+
+  # Compile and run a 4GL program
+  run:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: 4gl-compiler:latest
+    volumes:
+      - ./test_cases:/app/test_cases:ro
+      - ./output:/app/output
+      - ./src:/app/src:ro
+      - ./scripts:/app/scripts:ro
+    working_dir: /app
+    entrypoint: ["/app/scripts/run.sh"]
+    # Usage: docker-compose run run test_cases/output.4gl
+
+  # Development service with interactive shell
+  dev:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: 4gl-compiler:latest
+    volumes:
+      - ./test_cases:/app/test_cases
+      - ./output:/app/output
+      - ./src:/app/src
+      - ./scripts:/app/scripts
+      - ./typings:/app/typings
+    working_dir: /app
+    entrypoint: ["/bin/bash"]
+    stdin_open: true
+    tty: true
+
+  # Test runner service
+  test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: 4gl-compiler:latest
+    volumes:
+      - ./test_cases:/app/test_cases:ro
+      - ./src:/app/src:ro
+    working_dir: /app
+    entrypoint: ["python", "-m", "pytest"]
+    command: ["-v"]
