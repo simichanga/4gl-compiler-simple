@@ -1,0 +1,28 @@
+{
+  "line": 1,
+  "column": 1,
+  "node_type": "Program",
+  "definitions": [],
+  "main": {
+    "line": 1,
+    "column": 1,
+    "node_type": "MainBlock",
+    "locals": [],
+    "body": [
+      {
+        "line": 2,
+        "column": 3,
+        "node_type": "DisplayStatement",
+        "expressions": [
+          {
+            "line": 2,
+            "column": 11,
+            "node_type": "Literal",
+            "value": "\"Hello World\"",
+            "type_name": "STRING"
+          }
+        ]
+      }
+    ]
+  }
+}

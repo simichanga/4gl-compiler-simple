@@ -1,0 +1,44 @@
+# Git
+.git
+.gitignore
+
+# Python
+__pycache__
+*.py[cod]
+*$py.class
+*.so
+.Python
+.pytest_cache
+.mypy_cache
+*.egg-info
+dist
+build
+eggs
+*.egg
+
+# Virtual environments
+venv
+.venv
+env
+.env
+
+# IDE
+.vscode
+.idea
+*.swp
+*.swo
+
+# Output (will be mounted as volume)
+output/
+
+# Documentation
+*.md
+LICENSE
+
+# Misc
+.DS_Store
+Thumbs.db
+*.log
+
+# Keep scripts
+!scripts/
