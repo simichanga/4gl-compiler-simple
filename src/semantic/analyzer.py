@@ -1,0 +1,772 @@
+# src/semantic/analyzer.py
+"""
+Semantic Analyzer.
+
+Performs semantic analysis on the AST:
+- Builds and populates symbol table
+- Resolves variable and function references
+- Type checking and inference
+- Semantic validation (undefined vars, type mismatches)
+
+The analyzer walks the AST twice:
+1. First pass: Collect all definitions (functions, globals)
+2. Second pass: Validate and type-check all usage
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Optional, List, Dict, Any, Callable
+from enum import Enum, auto
+
+from src.semantic.symbols import (
+    SymbolTable,
+    Symbol,
+    VariableSymbol,
+    FunctionSymbol,
+    ParameterSymbol,
+    Scope,
+    ScopeKind,
+)
+from src.types import (
+    Type,
+    TypeKind,
+    TypeRegistry,
+    VoidType,
+    IntegerType,
+    SmallIntType,
+    FloatType,
+    CharType,
+    DateType,
+    StringType,
+    ArrayType,
+)
+
+if TYPE_CHECKING:
+    from src.parser.ast_nodes import (
+        Program,
+        MainBlock,
+        FunctionDef,
+        Statement,
+        Expression,
+        VariableDecl,
+        Assignment,
+        DisplayStatement,
+        PromptStatement,
+        IfStatement,
+        WhileStatement,
+        ForStatement,
+        ReturnStatement,
+        CallStatement,
+        ExitStatement,
+        Variable,
+        ArrayAccess,
+        BinaryOp,
+        UnaryOp,
+        FunctionCall,
+        Number,
+        StringLiteral,
+        Identifier,
+    )
+
+
+class SemanticErrorKind(Enum):
+    """Classification of semantic errors."""
+    UNDEFINED_VARIABLE = auto()
+    UNDEFINED_FUNCTION = auto()
+    REDEFINITION = auto()
+    TYPE_MISMATCH = auto()
+    ARGUMENT_COUNT = auto()
+    INVALID_OPERATION = auto()
+    INVALID_ARRAY_ACCESS = auto()
+    NOT_AN_ARRAY = auto()
+    NOT_A_FUNCTION = auto()
+    RETURN_OUTSIDE_FUNCTION = auto()
+    VOID_RETURN_VALUE = auto()
+    MISSING_RETURN_VALUE = auto()
+
+
+@dataclass
+class SemanticError:
+    """
+    Represents a semantic error.
+    
+    Attributes:
+        kind: Classification of the error
+        message: Human-readable error message
+        line: Source line number (if available)
+        column: Source column (if available)
+        symbol_name: Related symbol name (if applicable)
+    """
+    kind: SemanticErrorKind
+    message: str
+    line: Optional[int] = None
+    column: Optional[int] = None
+    symbol_name: Optional[str] = None
+    
+    def __str__(self) -> str:
+        loc = ""
+        if self.line is not None:
+            loc = f" at line {self.line}"
+            if self.column is not None:
+                loc += f", column {self.column}"
+        return f"SemanticError{loc}: {self.message}"
+
+
+@dataclass
+class AnalysisResult:
+    """
+    Result of semantic analysis.
+    
+    Attributes:
+        symbols: The populated symbol table
+        types: The type registry used
+        errors: List of semantic errors found
+        warnings: List of warnings (non-fatal issues)
+    """
+    symbols: SymbolTable
+    types: TypeRegistry
+    errors: List[SemanticError] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    
+    @property
+    def has_errors(self) -> bool:
+        return len(self.errors) > 0
+    
+    @property
+    def is_valid(self) -> bool:
+        return not self.has_errors
+
+
+class SemanticAnalyzer:
+    """
+    Semantic analyzer for 4GL programs.
+    
+    Walks the AST to:
+    1. Build a symbol table with all definitions
+    2. Resolve all identifier references
+    3. Type-check expressions and statements
+    4. Report semantic errors
+    
+    Usage:
+        analyzer = SemanticAnalyzer()
+        result = analyzer.analyze(ast)
+        if result.has_errors:
+            for error in result.errors:
+                print(error)
+    """
+    
+    def __init__(self, type_registry: Optional[TypeRegistry] = None):
+        """
+        Initialize the analyzer.
+        
+        Args:
+            type_registry: Optional type registry (creates new if None)
+        """
+        self._types = type_registry or TypeRegistry()
+        self._symbols = SymbolTable()
+        self._errors: List[SemanticError] = []
+        self._warnings: List[str] = []
+        self._current_function: Optional[FunctionSymbol] = None
+    
+    def analyze(self, program) -> AnalysisResult:
+        """
+        Perform semantic analysis on a program AST.
+        
+        Args:
+            program: The Program AST node
+            
+        Returns:
+            AnalysisResult with symbols, types, and any errors
+        """
+        self._errors = []
+        self._warnings = []
+        self._symbols = SymbolTable()
+        
+        # First pass: collect definitions
+        self._collect_definitions(program)
+        
+        # Second pass: validate and type-check
+        self._validate_program(program)
+        
+        return AnalysisResult(
+            symbols=self._symbols,
+            types=self._types,
+            errors=self._errors,
+            warnings=self._warnings,
+        )
+    
+    def _error(
+        self,
+        kind: SemanticErrorKind,
+        message: str,
+        node: Any = None,
+        symbol_name: Optional[str] = None
+    ) -> None:
+        """Record a semantic error."""
+        line = getattr(node, 'line', None)
+        column = getattr(node, 'column', None)
+        self._errors.append(SemanticError(
+            kind=kind,
+            message=message,
+            line=line,
+            column=column,
+            symbol_name=symbol_name,
+        ))
+    
+    def _warn(self, message: str) -> None:
+        """Record a warning."""
+        self._warnings.append(message)
+    
+    # -------------------------------------------------------------------------
+    # Pass 1: Collect definitions
+    # -------------------------------------------------------------------------
+    
+    def _collect_definitions(self, program) -> None:
+        """First pass: collect all top-level definitions."""
+        # Collect global variables
+        for var_decl in getattr(program, 'globals', []) or []:
+            self._declare_variable(var_decl, is_global=True)
+        
+        # Collect function definitions
+        for func_def in getattr(program, 'functions', []) or []:
+            self._declare_function(func_def)
+        
+        # Declare MAIN as a function if present
+        if program.main:
+            self._declare_main(program.main)
+    
+    def _declare_variable(self, var_decl, is_global: bool = False) -> None:
+        """Declare a variable from its AST node."""
+        name = var_decl.name
+        var_type = self._resolve_type(var_decl.type, getattr(var_decl, 'size', None))
+        
+        array_bounds = None
+        is_array = False
+        
+        if hasattr(var_decl, 'is_array') and var_decl.is_array:
+            is_array = True
+            lower = getattr(var_decl, 'lower_bound', 1) or 1
+            upper = getattr(var_decl, 'upper_bound', 1) or 1
+            array_bounds = (lower, upper)
+            length = upper - lower + 1
+            var_type = ArrayType(var_type, length)
+        
+        symbol = VariableSymbol(
+            name=name,
+            declared_type=var_type,
+            is_global=is_global,
+            is_array=is_array,
+            array_bounds=array_bounds,
+        )
+        
+        try:
+            if is_global:
+                self._symbols.define_global(symbol)
+            else:
+                self._symbols.define(symbol)
+        except ValueError as e:
+            self._error(
+                SemanticErrorKind.REDEFINITION,
+                str(e),
+                var_decl,
+                name
+            )
+    
+    def _declare_function(self, func_def) -> None:
+        """Declare a function from its AST node."""
+        name = func_def.name
+        return_type = VoidType()
+        
+        if func_def.return_type:
+            return_type = self._resolve_type(
+                func_def.return_type,
+                getattr(func_def, 'return_size', None)
+            )
+        
+        # Build parameter list
+        params: List[ParameterSymbol] = []
+        for i, param in enumerate(func_def.parameters or []):
+            param_type = self._resolve_type(
+                param.type,
+                getattr(param, 'size', None)
+            )
+            params.append(ParameterSymbol(
+                name=param.name,
+                declared_type=param_type,
+                index=i,
+                is_byref=False,  # TODO: support INOUT parameters
+            ))
+        
+        symbol = FunctionSymbol(
+            name=name,
+            declared_type=return_type,
+            parameters=tuple(params),
+            is_main=False,
+            is_external=False,
+        )
+        
+        try:
+            self._symbols.define_global(symbol)
+        except ValueError as e:
+            self._error(
+                SemanticErrorKind.REDEFINITION,
+                str(e),
+                func_def,
+                name
+            )
+    
+    def _declare_main(self, main_block) -> None:
+        """Declare MAIN as a special function."""
+        symbol = FunctionSymbol(
+            name="MAIN",
+            declared_type=VoidType(),
+            parameters=(),
+            is_main=True,
+            is_external=False,
+        )
+        try:
+            self._symbols.define_global(symbol)
+        except ValueError:
+            pass  # MAIN might already be declared
+    
+    # -------------------------------------------------------------------------
+    # Type resolution
+    # -------------------------------------------------------------------------
+    
+    def _resolve_type(
+        self,
+        type_name: str,
+        size: Optional[int] = None
+    ) -> Type:
+        """Resolve a type name to a Type object."""
+        upper_name = type_name.upper()
+        
+        if upper_name == "CHAR":
+            return self._types.char(size or 1)
+        elif upper_name in ("INT", "INTEGER"):
+            return self._types.integer
+        elif upper_name == "SMALLINT":
+            return self._types.smallint
+        elif upper_name in ("FLOAT", "REAL", "DOUBLE"):
+            return self._types.float
+        elif upper_name == "DATE":
+            return self._types.date
+        elif upper_name == "STRING":
+            return self._types.string
+        else:
+            # Check for user-defined types
+            if self._types.has_type(upper_name):
+                return self._types.lookup(upper_name)
+            # Default to INTEGER for unknown types
+            self._warn(f"Unknown type '{type_name}', defaulting to INTEGER")
+            return self._types.integer
+    
+    # -------------------------------------------------------------------------
+    # Pass 2: Validation and type checking
+    # -------------------------------------------------------------------------
+    
+    def _validate_program(self, program) -> None:
+        """Second pass: validate all code."""
+        # Validate MAIN
+        if program.main:
+            self._validate_main(program.main)
+        
+        # Validate functions
+        for func_def in getattr(program, 'functions', []) or []:
+            self._validate_function(func_def)
+    
+    def _validate_main(self, main_block) -> None:
+        """Validate the MAIN block."""
+        func_sym = self._symbols.lookup_global("MAIN")
+        if not isinstance(func_sym, FunctionSymbol):
+            return
+        
+        self._current_function = func_sym
+        with self._symbols.scope(ScopeKind.FUNCTION, "MAIN"):
+            # Declare local variables
+            for var_decl in getattr(main_block, 'definitions', []) or []:
+                self._declare_variable(var_decl, is_global=False)
+            
+            # Validate statements
+            for stmt in main_block.statements or []:
+                self._validate_statement(stmt)
+        
+        self._current_function = None
+    
+    def _validate_function(self, func_def) -> None:
+        """Validate a function definition."""
+        func_sym = self._symbols.lookup_global(func_def.name)
+        if not isinstance(func_sym, FunctionSymbol):
+            return
+        
+        self._current_function = func_sym
+        with self._symbols.scope(ScopeKind.FUNCTION, func_def.name):
+            # Declare parameters
+            for param in func_sym.parameters:
+                self._symbols.define(param)
+            
+            # Declare local variables
+            for var_decl in getattr(func_def, 'definitions', []) or []:
+                self._declare_variable(var_decl, is_global=False)
+            
+            # Validate statements
+            for stmt in func_def.statements or []:
+                self._validate_statement(stmt)
+        
+        self._current_function = None
+    
+    def _validate_statement(self, stmt) -> None:
+        """Validate a statement."""
+        stmt_type = type(stmt).__name__
+        
+        if stmt_type == "Assignment":
+            self._validate_assignment(stmt)
+        elif stmt_type == "DisplayStatement":
+            self._validate_display(stmt)
+        elif stmt_type == "PromptStatement":
+            self._validate_prompt(stmt)
+        elif stmt_type == "IfStatement":
+            self._validate_if(stmt)
+        elif stmt_type == "WhileStatement":
+            self._validate_while(stmt)
+        elif stmt_type == "ForStatement":
+            self._validate_for(stmt)
+        elif stmt_type == "ReturnStatement":
+            self._validate_return(stmt)
+        elif stmt_type == "CallStatement":
+            self._validate_call(stmt)
+        elif stmt_type == "ExitStatement":
+            pass  # EXIT is always valid syntactically
+        else:
+            pass  # Unknown statement type
+    
+    def _validate_assignment(self, stmt) -> None:
+        """Validate an assignment statement."""
+        # Check target exists
+        target_type = self._check_lvalue(stmt.target)
+        
+        # Check expression type
+        if stmt.value:
+            value_type = self._infer_type(stmt.value)
+            
+            # Type compatibility check
+            if target_type and value_type:
+                if not self._types_compatible(value_type, target_type):
+                    self._warn(
+                        f"Assigning {value_type.kind.name} to {target_type.kind.name}"
+                    )
+    
+    def _validate_display(self, stmt) -> None:
+        """Validate a DISPLAY statement."""
+        for expr in stmt.expressions or []:
+            self._infer_type(expr)
+    
+    def _validate_prompt(self, stmt) -> None:
+        """Validate a PROMPT statement."""
+        for expr in getattr(stmt, 'prompts', []) or []:
+            self._infer_type(expr)
+        
+        for var in getattr(stmt, 'variables', []) or []:
+            self._check_lvalue(var)
+    
+    def _validate_if(self, stmt) -> None:
+        """Validate an IF statement."""
+        self._infer_type(stmt.condition)
+        
+        with self._symbols.scope(ScopeKind.BLOCK):
+            for s in stmt.then_block or []:
+                self._validate_statement(s)
+        
+        if stmt.else_block:
+            with self._symbols.scope(ScopeKind.BLOCK):
+                for s in stmt.else_block:
+                    self._validate_statement(s)
+    
+    def _validate_while(self, stmt) -> None:
+        """Validate a WHILE statement."""
+        self._infer_type(stmt.condition)
+        
+        with self._symbols.scope(ScopeKind.BLOCK):
+            for s in stmt.body or []:
+                self._validate_statement(s)
+    
+    def _validate_for(self, stmt) -> None:
+        """Validate a FOR statement."""
+        # Check loop variable
+        var_sym = self._symbols.lookup(stmt.variable)
+        if not var_sym:
+            self._error(
+                SemanticErrorKind.UNDEFINED_VARIABLE,
+                f"Undefined loop variable '{stmt.variable}'",
+                stmt,
+                stmt.variable
+            )
+        
+        self._infer_type(stmt.start)
+        self._infer_type(stmt.end)
+        
+        if stmt.step:
+            self._infer_type(stmt.step)
+        
+        with self._symbols.scope(ScopeKind.BLOCK):
+            for s in stmt.body or []:
+                self._validate_statement(s)
+    
+    def _validate_return(self, stmt) -> None:
+        """Validate a RETURN statement."""
+        if not self._current_function:
+            self._error(
+                SemanticErrorKind.RETURN_OUTSIDE_FUNCTION,
+                "RETURN outside of function",
+                stmt
+            )
+            return
+        
+        return_type = self._current_function.return_type
+        
+        if stmt.value:
+            if return_type.is_void():
+                self._error(
+                    SemanticErrorKind.VOID_RETURN_VALUE,
+                    f"Function '{self._current_function.name}' should not return a value",
+                    stmt
+                )
+            else:
+                value_type = self._infer_type(stmt.value)
+                if value_type and not self._types_compatible(value_type, return_type):
+                    self._warn(
+                        f"Returning {value_type.kind.name} from function "
+                        f"expecting {return_type.kind.name}"
+                    )
+        else:
+            if not return_type.is_void():
+                self._error(
+                    SemanticErrorKind.MISSING_RETURN_VALUE,
+                    f"Function '{self._current_function.name}' must return a value",
+                    stmt
+                )
+    
+    def _validate_call(self, stmt) -> None:
+        """Validate a CALL statement."""
+        func_name = stmt.function_name
+        func_sym = self._symbols.lookup(func_name)
+        
+        if not func_sym:
+            self._error(
+                SemanticErrorKind.UNDEFINED_FUNCTION,
+                f"Undefined function '{func_name}'",
+                stmt,
+                func_name
+            )
+            return
+        
+        if not isinstance(func_sym, FunctionSymbol):
+            self._error(
+                SemanticErrorKind.NOT_A_FUNCTION,
+                f"'{func_name}' is not a function",
+                stmt,
+                func_name
+            )
+            return
+        
+        # Check argument count
+        args = stmt.arguments or []
+        expected = func_sym.param_count
+        actual = len(args)
+        
+        if actual != expected:
+            self._error(
+                SemanticErrorKind.ARGUMENT_COUNT,
+                f"Function '{func_name}' expects {expected} arguments, got {actual}",
+                stmt,
+                func_name
+            )
+        
+        # Check argument types
+        for arg in args:
+            self._infer_type(arg)
+    
+    # -------------------------------------------------------------------------
+    # Type inference
+    # -------------------------------------------------------------------------
+    
+    def _check_lvalue(self, node) -> Optional[Type]:
+        """Check that a node is a valid assignment target and return its type."""
+        node_type = type(node).__name__
+        
+        if node_type == "Variable":
+            sym = self._symbols.lookup(node.name)
+            if not sym:
+                self._error(
+                    SemanticErrorKind.UNDEFINED_VARIABLE,
+                    f"Undefined variable '{node.name}'",
+                    node,
+                    node.name
+                )
+                return None
+            return sym.declared_type
+        
+        elif node_type == "ArrayAccess":
+            sym = self._symbols.lookup(node.array_name)
+            if not sym:
+                self._error(
+                    SemanticErrorKind.UNDEFINED_VARIABLE,
+                    f"Undefined array '{node.array_name}'",
+                    node,
+                    node.array_name
+                )
+                return None
+            
+            if not isinstance(sym, VariableSymbol) or not sym.is_array:
+                self._error(
+                    SemanticErrorKind.NOT_AN_ARRAY,
+                    f"'{node.array_name}' is not an array",
+                    node,
+                    node.array_name
+                )
+                return None
+            
+            # Check index type
+            self._infer_type(node.index)
+            
+            # Return element type
+            if isinstance(sym.declared_type, ArrayType):
+                return sym.declared_type.element_type
+            return None
+        
+        self._error(
+            SemanticErrorKind.INVALID_OPERATION,
+            "Invalid assignment target",
+            node
+        )
+        return None
+    
+    def _infer_type(self, expr) -> Optional[Type]:
+        """Infer the type of an expression."""
+        if expr is None:
+            return None
+        
+        expr_type = type(expr).__name__
+        
+        if expr_type == "Number":
+            # Check if it has a decimal point
+            if isinstance(expr.value, float) or '.' in str(expr.value):
+                return self._types.float
+            return self._types.integer
+        
+        elif expr_type == "StringLiteral":
+            length = len(expr.value) if hasattr(expr, 'value') else 1
+            return self._types.char(length)
+        
+        elif expr_type == "Variable":
+            sym = self._symbols.lookup(expr.name)
+            if not sym:
+                self._error(
+                    SemanticErrorKind.UNDEFINED_VARIABLE,
+                    f"Undefined variable '{expr.name}'",
+                    expr,
+                    expr.name
+                )
+                return None
+            return sym.declared_type
+        
+        elif expr_type == "ArrayAccess":
+            sym = self._symbols.lookup(expr.array_name)
+            if not sym:
+                self._error(
+                    SemanticErrorKind.UNDEFINED_VARIABLE,
+                    f"Undefined array '{expr.array_name}'",
+                    expr,
+                    expr.array_name
+                )
+                return None
+            
+            if not isinstance(sym, VariableSymbol) or not sym.is_array:
+                self._error(
+                    SemanticErrorKind.NOT_AN_ARRAY,
+                    f"'{expr.array_name}' is not an array",
+                    expr,
+                    expr.array_name
+                )
+                return None
+            
+            self._infer_type(expr.index)
+            
+            if isinstance(sym.declared_type, ArrayType):
+                return sym.declared_type.element_type
+            return self._types.integer
+        
+        elif expr_type == "BinaryOp":
+            left_type = self._infer_type(expr.left)
+            right_type = self._infer_type(expr.right)
+            
+            op = expr.op if hasattr(expr, 'op') else expr.operator
+            
+            # Comparison operators always return boolean (INTEGER)
+            if op in ('<', '>', '<=', '>=', '=', '==', '!=', '<>', 'AND', 'OR'):
+                return self._types.integer
+            
+            # Arithmetic: promote to wider type
+            if left_type and right_type:
+                if left_type.kind == TypeKind.FLOAT or right_type.kind == TypeKind.FLOAT:
+                    return self._types.float
+            
+            return left_type or right_type or self._types.integer
+        
+        elif expr_type == "UnaryOp":
+            operand_type = self._infer_type(expr.operand)
+            
+            op = expr.op if hasattr(expr, 'op') else expr.operator
+            if op in ('NOT', '!'):
+                return self._types.integer
+            
+            return operand_type
+        
+        elif expr_type == "FunctionCall":
+            func_name = expr.function_name if hasattr(expr, 'function_name') else expr.name
+            func_sym = self._symbols.lookup(func_name)
+            
+            if not func_sym:
+                self._error(
+                    SemanticErrorKind.UNDEFINED_FUNCTION,
+                    f"Undefined function '{func_name}'",
+                    expr,
+                    func_name
+                )
+                return None
+            
+            if not isinstance(func_sym, FunctionSymbol):
+                self._error(
+                    SemanticErrorKind.NOT_A_FUNCTION,
+                    f"'{func_name}' is not a function",
+                    expr,
+                    func_name
+                )
+                return None
+            
+            # Check arguments
+            args = expr.arguments if hasattr(expr, 'arguments') else []
+            for arg in args or []:
+                self._infer_type(arg)
+            
+            return func_sym.return_type
+        
+        elif expr_type == "Identifier":
+            sym = self._symbols.lookup(expr.name)
+            if not sym:
+                self._error(
+                    SemanticErrorKind.UNDEFINED_VARIABLE,
+                    f"Undefined identifier '{expr.name}'",
+                    expr,
+                    expr.name
+                )
+                return None
+            return sym.declared_type
+        
+        return None
+    
+    def _types_compatible(self, source: Type, target: Type) -> bool:
+        """Check if source type can be assigned to target type."""
+        if source == target:
+            return True
+        return source.can_coerce_to(target)
