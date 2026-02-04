@@ -32,6 +32,7 @@ from parser.ast_nodes import (
 )
 
 from src.logging_config import get_logger
+from src.diagnostics import Diagnostic
 
 logger = get_logger(__name__)
 
@@ -142,7 +143,7 @@ class CodeGenerator:
         # Add a flag to control runtime implementation inclusion
         self.include_runtime_impl = False
         # Diagnostics collected during code generation (non-fatal)
-        self.diagnostics: List[str] = []
+        self.diagnostics: List[Diagnostic] = []
 
     # ===== Helper methods to prevent duplicate terminators =====
     def _safe_ret(self, value: Optional[ir.Value] = None) -> None:
@@ -503,10 +504,11 @@ class CodeGenerator:
         if var_ptr is None:
             # Create a global variable (fallback) and record diagnostic
             msg = f"Implicit global created for assignment to: {stmt.variable}"
-            if msg not in self.diagnostics:
-                self.diagnostics.append(msg)
+            if not any(d.message == msg for d in self.diagnostics):
+                diag = Diagnostic('WARNING', msg, metadata={"event": "implicit_global_created", "variable": stmt.variable})
+                self.diagnostics.append(diag)
                 try:
-                    logger.warning(msg, extra={"event": "implicit_global_created", "variable": stmt.variable})
+                    logger.warning(msg, extra={"diagnostic": diag.to_dict()})
                 except Exception:
                     pass
             var_ptr = ir.GlobalVariable(
@@ -997,10 +999,11 @@ class CodeGenerator:
         # Record diagnostic for undefined variable usage (non-fatal)
         if ptr is None and vt is None:
             msg = f"Undefined variable used: {name}"
-            if msg not in self.diagnostics:
-                self.diagnostics.append(msg)
+            if not any(d.message == msg for d in self.diagnostics):
+                diag = Diagnostic('WARNING', msg, metadata={"event": "undefined_variable", "variable": name})
+                self.diagnostics.append(diag)
                 try:
-                    logger.warning(msg, extra={"event": "undefined_variable", "variable": name})
+                    logger.warning(msg, extra={"diagnostic": diag.to_dict()})
                 except Exception:
                     pass
 
@@ -1008,7 +1011,8 @@ class CodeGenerator:
 
     def get_diagnostics(self) -> List[str]:
         """Return diagnostics collected during code generation."""
-        return list(self.diagnostics)
+        # Return serializable dicts for external consumers
+        return [d.to_dict() for d in self.diagnostics]
 
     def _declare_local(self, name: str, ptr: ir.Value, type_name: str = None, size: Optional[int] = None):
         """Register a local variable pointer and its declared type/size."""

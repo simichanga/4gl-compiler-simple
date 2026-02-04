@@ -63,6 +63,8 @@ class Compiler:
         self.ast: Optional[Program] = None
         # Diagnostics from codegen (populated by compile_to_ir)
         self.last_diagnostics: List[str] = []
+        # Structured diagnostics (list of dicts)
+        self.last_diagnostics_structured: List[dict] = []
         
     def compile(self, source_code: str) -> Dict[str, Any]:
         """
@@ -78,6 +80,7 @@ class Compiler:
             'tokens': [],
             'ast': None,
             'errors': [],
+            'diagnostics': [],
             'success': False
         }
         
@@ -87,6 +90,9 @@ class Compiler:
             
             # Phase 2: Syntax Analysis
             result['ast'] = self.syntax_analysis(result['tokens'])
+
+            # Attach any diagnostics from previous runs (likely empty unless compile_to_ir was used)
+            result['diagnostics'] = getattr(self, 'last_diagnostics_structured', [])
             
             result['success'] = True
             
@@ -120,7 +126,9 @@ class Compiler:
         module = codegen.generate_code(ast)
         # Collect diagnostics from codegen (non-fatal warnings/errors)
         try:
-            self.last_diagnostics = codegen.get_diagnostics()
+            self.last_diagnostics_structured = codegen.get_diagnostics()
+            # Maintain backwards-compatible simple messages list too
+            self.last_diagnostics = [d.get('message') if isinstance(d, dict) else str(d) for d in self.last_diagnostics_structured]
         except Exception:
             self.last_diagnostics = []
         
