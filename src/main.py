@@ -383,6 +383,16 @@ def main():
     # Configure structured logging
     configure_logging(getattr(args, 'verbose', False))
     logger = get_logger(__name__)
+    # Respect --min-severity by adjusting root logger level so module-level logger calls obey it
+    try:
+        import logging as _logging
+        min_sev = getattr(args, 'min_severity', None)
+        if min_sev:
+            level_map = {'INFO': _logging.INFO, 'WARNING': _logging.WARNING, 'ERROR': _logging.ERROR}
+            _level = level_map.get(min_sev.upper(), _logging.WARNING)
+            _logging.getLogger().setLevel(_level)
+    except Exception:
+        pass
     
     # Handle version flag
     if args.version:
