@@ -223,11 +223,18 @@ class SemanticAnalyzer:
     
     def _collect_definitions(self, program) -> None:
         """First pass: collect all top-level definitions."""
-        # Collect global variables
+        # Handle definitions (contains both VariableDecl and FunctionDef)
+        for defn in getattr(program, 'definitions', []) or []:
+            defn_type = type(defn).__name__
+            if defn_type == 'VariableDecl':
+                self._declare_variable(defn, is_global=True)
+            elif defn_type == 'FunctionDef':
+                self._declare_function(defn)
+        
+        # Legacy support for separate globals/functions attributes
         for var_decl in getattr(program, 'globals', []) or []:
             self._declare_variable(var_decl, is_global=True)
         
-        # Collect function definitions
         for func_def in getattr(program, 'functions', []) or []:
             self._declare_function(func_def)
         
@@ -286,11 +293,14 @@ class SemanticAnalyzer:
                 getattr(func_def, 'return_size', None)
             )
         
-        # Build parameter list
+        # Build parameter list - AST uses 'params', but we check both
+        func_params = getattr(func_def, 'params', None) or getattr(func_def, 'parameters', []) or []
         params: List[ParameterSymbol] = []
-        for i, param in enumerate(func_def.parameters or []):
+        for i, param in enumerate(func_params):
+            # Params are VariableDecl, use type_name not type
+            param_type_name = getattr(param, 'type_name', None) or getattr(param, 'type', 'INTEGER')
             param_type = self._resolve_type(
-                param.type,
+                param_type_name,
                 getattr(param, 'size', None)
             )
             params.append(ParameterSymbol(
@@ -381,7 +391,12 @@ class SemanticAnalyzer:
         if program.main:
             self._validate_main(program.main)
         
-        # Validate functions
+        # Validate functions from definitions
+        for defn in getattr(program, 'definitions', []) or []:
+            if type(defn).__name__ == 'FunctionDef':
+                self._validate_function(defn)
+        
+        # Legacy support for program.functions
         for func_def in getattr(program, 'functions', []) or []:
             self._validate_function(func_def)
     
@@ -415,12 +430,14 @@ class SemanticAnalyzer:
             for param in func_sym.parameters:
                 self._symbols.define(param)
             
-            # Declare local variables
-            for var_decl in getattr(func_def, 'definitions', []) or []:
+            # Declare local variables - AST uses 'locals', legacy uses 'definitions'
+            func_locals = getattr(func_def, 'locals', None) or getattr(func_def, 'definitions', []) or []
+            for var_decl in func_locals:
                 self._declare_variable(var_decl, is_global=False)
             
-            # Validate statements
-            for stmt in func_def.statements or []:
+            # Validate statements - AST uses 'body', legacy uses 'statements'
+            func_body = getattr(func_def, 'body', None) or getattr(func_def, 'statements', []) or []
+            for stmt in func_body:
                 self._validate_statement(stmt)
         
         self._current_function = None
@@ -540,15 +557,19 @@ class SemanticAnalyzer:
         
         return_type = self._current_function.return_type
         
-        if stmt.value:
+        # AST uses 'expression', legacy uses 'value'
+        ret_value = getattr(stmt, 'expression', None) or getattr(stmt, 'value', None)
+        
+        if ret_value:
             if return_type.is_void():
-                self._error(
-                    SemanticErrorKind.VOID_RETURN_VALUE,
-                    f"Function '{self._current_function.name}' should not return a value",
-                    stmt
+                # Function returns value without declared return type
+                # This is common in 4GL - just warn, don't error
+                self._warn(
+                    f"Function '{self._current_function.name}' returns a value "
+                    f"but no return type is declared"
                 )
             else:
-                value_type = self._infer_type(stmt.value)
+                value_type = self._infer_type(ret_value)
                 if value_type and not self._types_compatible(value_type, return_type):
                     self._warn(
                         f"Returning {value_type.kind.name} from function "
@@ -564,7 +585,8 @@ class SemanticAnalyzer:
     
     def _validate_call(self, stmt) -> None:
         """Validate a CALL statement."""
-        func_name = stmt.function_name
+        # AST uses 'function' attribute, but we check for both for compatibility
+        func_name = getattr(stmt, 'function', None) or getattr(stmt, 'function_name', '')
         func_sym = self._symbols.lookup(func_name)
         
         if not func_sym:
