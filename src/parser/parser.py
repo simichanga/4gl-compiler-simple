@@ -19,6 +19,10 @@ from parser.ast_nodes import (BinaryOp, CallStatement, Definition,
                                   LetStatement, Literal, MainBlock, Program,
                                   ReturnStatement, Statement, UnaryOp,
                                   Variable, VariableDecl, WhileStatement)
+from src.diagnostics import Diagnostic
+from src.logging_config import get_logger
+
+logger = get_logger(__name__)
 
 
 class ParseError(Exception):
@@ -41,12 +45,21 @@ class Parser:
         self.tokens = tokens
         self.pos = 0
         self.current_token = self.tokens[0]
+        # Structured diagnostics collected during parsing
+        self.diagnostics: List[Dict] = []
 
     def error(self, message: str) -> ParseError:
         """Create a parse error with current token context."""
         if not self.current_token:
             # This shouldn't happen since we validate in __init__
             raise ValueError("Parser in invalid state - no current token")
+        # Record diagnostic and log
+        diag = Diagnostic('ERROR', message, metadata={'token': {'type': self.current_token.type.name, 'line': self.current_token.line, 'column': self.current_token.column}})
+        try:
+            self.diagnostics.append(diag.to_dict())
+            logger.error(message, extra={'diagnostic': diag.to_dict()})
+        except Exception:
+            pass
         return ParseError(message, self.current_token)
 
     def advance(self):
