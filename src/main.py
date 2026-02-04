@@ -17,8 +17,16 @@ from typing import Optional, List, Dict, Any, Union
 from dataclasses import is_dataclass, asdict
 
 
-# Add src directory to Python path for module imports
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Add project root to Python path so absolute `src.*` imports work
+# When running `python src/main.py`, Python sets sys.path[0] to the
+# `src` directory which prevents `import src.*` from resolving. Add
+# the parent directory (project root) instead.
+_SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+_PROJECT_ROOT = os.path.dirname(_SRC_DIR)
+# Ensure the `src` package modules (e.g. `lexer`) and absolute `src.*` imports both work
+# when the script is run directly. Insert `src` dir and project root into sys.path.
+sys.path.insert(0, _SRC_DIR)
+sys.path.insert(0, _PROJECT_ROOT)
 
 from lexer.lexer import Lexer
 from lexer.tokens import Token, TokenType
@@ -269,6 +277,8 @@ Examples:
   python main.py program.4gl --dump-ast         # Dump AST to JSON
   python main.py program.4gl --dump-all         # Dump both tokens and AST
   python main.py program.4gl --compile          # Compile to LLVM IR
+  python main.py program.4gl --run              # Compile and run immediately
+  python main.py program.4gl --run --timeout 60 # Run with 60s timeout
   python main.py program.4gl --output-dir build # Specify output directory
   python main.py program.4gl --verbose          # Detailed output
             """
@@ -371,6 +381,19 @@ Examples:
             '--version',
             action='store_true',
             help='Show compiler version'
+        )
+        
+        self.parser.add_argument(
+            '--run', '-r',
+            action='store_true',
+            help='Compile and run the program immediately'
+        )
+        
+        self.parser.add_argument(
+            '--timeout',
+            type=float,
+            default=30.0,
+            help='Timeout in seconds for program execution (default: 30)'
         )
     
     def parse_args(self) -> argparse.Namespace:
@@ -525,8 +548,94 @@ def _run_new_pipeline(
     if compile_code and result.ir_text:
         output_file = args.output_file or str(output_base / "output.ll")
         file_processor.write_output(result.ir_text, output_file)
+        # Remember IR file path for potential fallbacks
+        ir_file_path = output_file
         if args.verbose:
             print(f"LLVM IR written to: {output_file}")
+
+        # If target is executable, try to compile to native and optionally run
+        if getattr(args, 'target', 'ir') == 'executable':
+            output_file = args.output_file or str(output_base / "output")
+
+            # Import runner utilities lazily to avoid top-level dependency
+            from src.runner import NativeCompiler, ProgramExecutor, CompilerError, ExecutionError
+            from src.runner.compiler import OptimizationLevel
+            from src.runner.executor import OutputMode
+
+            native_compiler = NativeCompiler()
+
+            if not NativeCompiler.is_available():
+                print("Error: No C compiler (clang/gcc) found on your system.")
+                print("  Windows: Install LLVM/Clang or MinGW-w64")
+                print("  Linux: sudo apt install clang")
+                print("  macOS: xcode-select --install")
+                return 1
+
+            try:
+                if args.verbose:
+                    print("Compiling to native executable...")
+
+                comp_result = native_compiler.compile(
+                    ir_code=result.ir_text,
+                    output_path=output_file,
+                    optimization=OptimizationLevel.DEBUG,
+                    keep_intermediates=args.verbose,
+                )
+
+                if args.verbose:
+                    print(f"Executable: {comp_result.executable_path}")
+                    if getattr(comp_result, 'warnings', None):
+                        print("Compiler warnings:")
+                        for warn in comp_result.warnings:
+                            print(f"  {warn}")
+
+                # If --run was specified, execute the program
+                if getattr(args, 'run', False):
+                    print("")
+                    print("=" * 50)
+                    print("PROGRAM OUTPUT")
+                    print("=" * 50)
+
+                    executor = ProgramExecutor(
+                        default_timeout=getattr(args, 'timeout', None),
+                        default_output_mode=OutputMode.STREAM,
+                    )
+
+                    exec_result = executor.run(comp_result.executable_path)
+
+                    print("")
+                    print("=" * 50)
+                    print(f"Exit code: {exec_result.returncode}")
+                    if exec_result.timed_out:
+                        print(f"(Timed out after {getattr(args, 'timeout', None)}s)")
+                    print(f"Duration: {exec_result.duration_seconds:.3f}s")
+                    print("=" * 50)
+
+                    return exec_result.returncode
+                else:
+                    print(f"Executable built: {comp_result.executable_path}")
+
+            except CompilerError as e:
+                print(f"Compilation failed: {e}")
+                if e.stderr:
+                    print(f"Details: {e.stderr}")
+                    # Try to fallback to `lli` (LLVM interpreter) if available
+                    import shutil, subprocess
+                    lli = shutil.which('lli')
+                    if lli:
+                        print("Falling back to `lli` to run the generated IR (no native executable built)")
+                        try:
+                            # Stream output directly
+                            rc = subprocess.call([lli, ir_file_path])
+                            return rc
+                        except Exception as ex:
+                            print(f"Failed to run with lli: {ex}")
+                            return 1
+
+                    return 1
+            except ExecutionError as e:
+                print(f"Execution failed: {e}")
+                return e.returncode
     
     # Print summary
     if args.verbose:
@@ -573,8 +682,14 @@ def main():
     compile_code = args.compile
     semantic_only = getattr(args, 'semantic_only', False)
     use_pipeline = getattr(args, 'use_pipeline', False)
+    run_program = getattr(args, 'run', False)
     
-    if not (dump_tokens or dump_ast or compile_code or semantic_only):
+    # --run implies --compile with target=executable
+    if run_program:
+        compile_code = True
+        args.target = 'executable'
+    
+    if not (dump_tokens or dump_ast or compile_code or semantic_only or run_program):
         print("No action specified. Use --dump-tokens, --dump-ast, --dump-all, --compile, or --semantic-only")
         cli.print_help()
         return 1
@@ -693,10 +808,73 @@ def main():
             
             elif args.target == 'executable':
                 output_file = args.output_file or str(output_base / "output")
-                build_type = 'debug'  # You can make this configurable
                 
-                # This should now work with 3 arguments
-                engine.compile_to_executable(ir_code, output_file, build_type)
+                # Use the new runner module for clean compilation and execution
+                from src.runner import NativeCompiler, ProgramExecutor, CompilerError, ExecutionError
+                from src.runner.compiler import OptimizationLevel
+                from src.runner.executor import OutputMode
+                
+                native_compiler = NativeCompiler()
+                
+                if not NativeCompiler.is_available():
+                    print("Error: No C compiler (clang/gcc) found on your system.")
+                    print("  Windows: Install LLVM/Clang or MinGW-w64")
+                    print("  Linux: sudo apt install clang")
+                    print("  macOS: xcode-select --install")
+                    return 1
+                
+                try:
+                    if args.verbose:
+                        print("Compiling to native executable...")
+                    
+                    comp_result = native_compiler.compile(
+                        ir_code=ir_code,
+                        output_path=output_file,
+                        optimization=OptimizationLevel.DEBUG,
+                        keep_intermediates=args.verbose,
+                    )
+                    
+                    if args.verbose:
+                        print(f"Executable: {comp_result.executable_path}")
+                        if comp_result.warnings:
+                            print("Compiler warnings:")
+                            for warn in comp_result.warnings:
+                                print(f"  {warn}")
+                    
+                    # Run the program if --run was specified
+                    if run_program:
+                        print("")
+                        print("=" * 50)
+                        print("PROGRAM OUTPUT")
+                        print("=" * 50)
+                        
+                        executor = ProgramExecutor(
+                            default_timeout=args.timeout,
+                            default_output_mode=OutputMode.STREAM,
+                        )
+                        
+                        exec_result = executor.run(comp_result.executable_path)
+                        
+                        print("")
+                        print("=" * 50)
+                        print(f"Exit code: {exec_result.returncode}")
+                        if exec_result.timed_out:
+                            print(f"(Timed out after {args.timeout}s)")
+                        print(f"Duration: {exec_result.duration_seconds:.3f}s")
+                        print("=" * 50)
+                        
+                        return exec_result.returncode
+                    else:
+                        print(f"Executable built: {comp_result.executable_path}")
+                        
+                except CompilerError as e:
+                    print(f"Compilation failed: {e}")
+                    if e.stderr:
+                        print(f"Details: {e.stderr}")
+                    return 1
+                except ExecutionError as e:
+                    print(f"Execution failed: {e}")
+                    return e.returncode
         
         # Print compilation summary
         if args.verbose and result:

@@ -1004,12 +1004,13 @@ class CodeGenerator:
 class CompilationEngine:
     """Handles the complete compilation pipeline from source to executable.
     
-    Uses LLVMBackend for LLVM initialization and target setup.
+    Uses:
+    - LLVMBackend for LLVM initialization and target setup
+    - src.runner.NativeCompiler for native executable generation
     """
     
     def __init__(self):
         # LLVM initialization is handled by LLVMBackend._init_llvm()
-        
         self.target_machine = None
         self._setup_target()
     
@@ -1046,64 +1047,58 @@ class CompilationEngine:
             with open(output_file, 'wb') as f:
                 f.write(obj_data)
                 
-            print(f"✅ Object file generated: {output_file}")
+            print(f"[OK] Object file generated: {output_file}")
                 
         except Exception as e:
-            print(f"❌ Error compiling to object: {e}")
+            print(f"[FAIL] Error compiling to object: {e}")
             print("Falling back to LLVM IR only")
             # Fallback: write IR file instead
             ir_file = output_file.replace('.o', '.ll')
             with open(ir_file, 'w') as f:
                 f.write(ir_string)
-            print(f"📄 LLVM IR written to: {ir_file}")
+            print(f"[INFO] LLVM IR written to: {ir_file}")
             raise
     
     def compile_to_executable(self, ir_string: str, output_file: str, build_type: str = 'debug') -> None:
         """
-        Compile LLVM IR to executable.
+        Compile LLVM IR to executable using NativeCompiler.
         
         Args:
             ir_string: LLVM IR code
             output_file: Output executable path  
-            build_type: Build type ('debug' or 'release') - now accepts this parameter
+            build_type: Build type ('debug' or 'release')
         """
-        from runtime.build import RuntimeBuilder
-        import subprocess
+        from src.runner import NativeCompiler, CompilerError
+        from src.runner.compiler import OptimizationLevel
         from pathlib import Path
         
+        # Map build_type to optimization level
+        opt_level = OptimizationLevel.DEBUG if build_type == 'debug' else OptimizationLevel.RELEASE
+        
         try:
-            # Step 1: Get runtime
-            builder = RuntimeBuilder()
-            runtime_obj = builder.compile_runtime()
+            compiler = NativeCompiler()
+            result = compiler.compile(
+                ir_code=ir_string,
+                output_path=output_file,
+                optimization=opt_level,
+                keep_intermediates=True,
+            )
             
-            # Step 2: Save IR to temporary file
-            temp_ir = Path(output_file).with_suffix('.temp.ll')
-            with open(temp_ir, 'w') as f:
-                f.write(ir_string)
-            
-            # Step 3: Use GCC to compile LLVM IR + runtime
-            cmd = ['gcc', str(temp_ir), str(runtime_obj), '-o', output_file]
-            
-            print(f"Linking with GCC: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            
-            # Cleanup
-            temp_ir.unlink()
-            
-            print(f"✅ Executable generated: {output_file}")
-            
-        except subprocess.CalledProcessError as e:
-            print(f"❌ Linking failed: {e.stderr}")
-            # Keep the IR file for debugging
-            print(f"📄 LLVM IR saved for debugging: {temp_ir}")
-            raise
-        except Exception as e:
-            print(f"❌ Failed to create executable: {e}")
+            if result.success:
+                print(f"[OK] Executable generated: {result.executable_path}")
+            else:
+                raise RuntimeError(f"Compilation failed - executable not created")
+                
+        except CompilerError as e:
+            print(f"[FAIL] Compilation failed: {e}")
+            if e.stderr:
+                print(f"Details: {e.stderr}")
             # Save IR as fallback
             ir_file = Path(output_file).with_suffix('.ll')
             with open(ir_file, 'w') as f:
                 f.write(ir_string)
-            print(f"📄 LLVM IR saved as fallback: {ir_file}")
+            print(f"[INFO] LLVM IR saved as fallback: {ir_file}")
+            raise
 
     # Expose diagnostics retrieval for external use
     def get_diagnostics(self) -> List[str]:

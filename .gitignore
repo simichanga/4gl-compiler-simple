@@ -1,2 +1,35 @@
+# Python caches
+__pycache__/
+**/__pycache__/
+*.py[cod]
+
+# Virtual envs
+.venv/
+venv/
+env/
+
+# Editor files
+.vscode/
+*.swp
+
+# Compiled objects and executables
+*.o
+*.so
+*.dll
+*.exe
+output/*/output
+
+# LLVM/clang/llc temporary outputs
+*.ll.tmp
+
+# Project outputs and temporary tokens
+output/tmp/
+output/*/tokens.json
+
+# Logs
+*.log
+
+# macOS
+.DS_Store
 .venv
 .output
