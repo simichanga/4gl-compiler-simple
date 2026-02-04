@@ -382,13 +382,12 @@ class CodeGenerator:
                 # allocate an i8* local and store the incoming pointer
                 ptr_type = ir.PointerType(ir.IntType(8))
                 param_ptr = self.builder.alloca(ptr_type, name=param.name)
-                self.locals[param.name] = param_ptr
-                self.variable_types[param.name] = (param.type_name, param.size)
+                self._declare_local(param.name, param_ptr, param.type_name, param.size)
                 self._store_value(param_ptr, arg)
             else:
                 param_var = self._allocate_variable(param)
                 self._store_value(param_var, arg)
-                self.locals[param.name] = param_var
+                self._declare_local(param.name, param_var, param.type_name, param.size)
 
         # Allocate remaining local variables
         for local_var in func_def.locals:
@@ -452,7 +451,7 @@ class CodeGenerator:
                 stmt.variable
             )
             var_ptr.initializer = ir.Constant(ir.IntType(32), 0)
-            self.globals[stmt.variable] = var_ptr
+            self._declare_global(stmt.variable, var_ptr, 'INTEGER', None)
         
         # Store the value
         # Heuristic: if the destination is an array alloca (CHAR array), handle
@@ -877,7 +876,7 @@ class CodeGenerator:
         
         llvm_type = self._get_llvm_type(var_decl.type_name, var_decl.size)
         ptr = self.builder.alloca(llvm_type, name=var_decl.name)
-        self.locals[var_decl.name] = ptr
+        self._declare_local(var_decl.name, ptr, var_decl.type_name, var_decl.size)
         
         # Initialize with default value
         try:
@@ -905,9 +904,7 @@ class CodeGenerator:
             # As a last resort, perform the direct store (preserve previous behavior)
             self.builder.store(init_val, ptr)
         # Record variable type/size for codegen helpers
-        if not hasattr(self, 'variable_types'):
-            self.variable_types = {}
-        self.variable_types[var_decl.name] = (var_decl.type_name, var_decl.size)
+        # variable_types already recorded by _declare_local above
         return ptr
     
     def _get_llvm_type(self, type_name: str, size: Optional[int] = None) -> ir.Type:
@@ -937,6 +934,26 @@ class CodeGenerator:
             ptr = self.globals[name]
 
         return ptr, vt
+
+    def _declare_local(self, name: str, ptr: ir.Value, type_name: str = None, size: Optional[int] = None):
+        """Register a local variable pointer and its declared type/size."""
+        if not hasattr(self, 'locals'):
+            self.locals = {}
+        if not hasattr(self, 'variable_types'):
+            self.variable_types = {}
+        self.locals[name] = ptr
+        if type_name is not None:
+            self.variable_types[name] = (type_name, size)
+
+    def _declare_global(self, name: str, ptr: ir.GlobalVariable, type_name: str = None, size: Optional[int] = None):
+        """Register a global variable and its declared type/size."""
+        if not hasattr(self, 'globals'):
+            self.globals = {}
+        if not hasattr(self, 'variable_types'):
+            self.variable_types = {}
+        self.globals[name] = ptr
+        if type_name is not None:
+            self.variable_types[name] = (type_name, size)
     
     def _implement_runtime_functions(self) -> None:
         """Implement runtime functions for standalone testing."""
