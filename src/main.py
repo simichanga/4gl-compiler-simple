@@ -348,6 +348,12 @@ Examples:
             action='store_true',
             help='Treat errors as fatal and exit non-zero'
         )
+        self.parser.add_argument(
+            '--min-severity',
+            choices=['INFO', 'WARNING', 'ERROR'],
+            default='WARNING',
+            help='Minimum diagnostic severity to report/consider for failure (default: WARNING)'
+        )
         
         self.parser.add_argument(
             '--version',
@@ -456,22 +462,29 @@ def main():
             # Surface structured diagnostics if any
             diagnostics_struct = getattr(compiler, 'last_diagnostics_structured', []) or []
             if diagnostics_struct:
-                logger.warning("Code generation produced diagnostics", extra={"count": len(diagnostics_struct)})
-                for d in diagnostics_struct:
-                    sev = d.get('severity', 'WARNING')
-                    msg = d.get('message', '')
-                    logger_method = logger.error if sev.upper() == 'ERROR' else logger.warning
-                    logger_method(msg, extra={"diagnostic": d})
+                # Apply minimum severity filter
+                sev_map = {'INFO': 1, 'WARNING': 2, 'ERROR': 3}
+                min_sev = getattr(args, 'min_severity', 'WARNING') or 'WARNING'
+                min_val = sev_map.get(min_sev.upper(), 2)
+                filtered = [d for d in diagnostics_struct if sev_map.get(d.get('severity', 'WARNING').upper(), 2) >= min_val]
 
-                # Fail-fast behavior based on CLI flags
-                has_error = any(d.get('severity', '').upper() == 'ERROR' for d in diagnostics_struct)
-                has_warning = any(d.get('severity', '').upper() == 'WARNING' for d in diagnostics_struct)
-                if getattr(args, 'fail_on_error', False) and has_error:
-                    logger.error('Failing due to diagnostics (errors present and --fail-on-error set)')
-                    return 2
-                if getattr(args, 'fail_on_warning', False) and has_warning:
-                    logger.error('Failing due to diagnostics (warnings present and --fail-on-warning set)')
-                    return 3
+                if filtered:
+                    logger.warning("Code generation produced diagnostics", extra={"count": len(filtered)})
+                    for d in filtered:
+                        sev = d.get('severity', 'WARNING')
+                        msg = d.get('message', '')
+                        logger_method = logger.error if sev.upper() == 'ERROR' else logger.warning
+                        logger_method(msg, extra={"diagnostic": d})
+
+                    # Fail-fast behavior based on CLI flags applied to filtered diagnostics
+                    has_error = any(d.get('severity', '').upper() == 'ERROR' for d in filtered)
+                    has_warning = any(d.get('severity', '').upper() == 'WARNING' for d in filtered)
+                    if getattr(args, 'fail_on_error', False) and has_error:
+                        logger.error('Failing due to diagnostics (errors present and --fail-on-error set)')
+                        return 2
+                    if getattr(args, 'fail_on_warning', False) and has_warning:
+                        logger.error('Failing due to diagnostics (warnings present and --fail-on-warning set)')
+                        return 3
             
             # Create compiler engine
             engine = CompilationEngine()
