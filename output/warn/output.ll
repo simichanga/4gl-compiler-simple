@@ -10,6 +10,10 @@ declare void @"free"(i8* %".1")
 
 declare i8* @"strcpy"(i8* %".1", i8* %".2")
 
+declare i8* @"memset"(i8* %".1", i32 %".2", i64 %".3")
+
+declare i8* @"memcpy"(i8* %".1", i8* %".2", i64 %".3")
+
 declare void @"display_integer"(i32 %".1")
 
 declare void @"display_float"(double %".1")
@@ -29,6 +33,12 @@ entry:
   %".3" = call i32 (i8*, ...) @"printf"(i8* %".2")
   ret void
 }
+
+declare i32 @"read_integer"()
+
+declare double @"read_float"()
+
+declare void @"read_string"(i8* %".1", i32 %".2")
 
 define void @"a"()
 {

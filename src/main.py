@@ -425,7 +425,8 @@ def _run_new_pipeline(
     if args.verbose:
         print("\nPipeline Stage Timings:")
         for stage, stage_result in result.stages.items():
-            status = "✓" if stage_result.success else "✗"
+            # Use ASCII-safe status indicators for Windows compatibility
+            status = "[OK]" if stage_result.success else "[FAIL]"
             print(f"  {status} {stage.name}: {stage_result.duration_ms:.2f}ms")
         print(f"  Total: {result.total_duration_ms:.2f}ms\n")
     
@@ -513,9 +514,9 @@ def _run_new_pipeline(
                 print("  (Unable to display types)")
         
         if result.success:
-            print("\n✓ Semantic analysis passed")
+            print("\n[PASS] Semantic analysis passed")
         else:
-            print("\n✗ Semantic analysis failed")
+            print("\n[FAIL] Semantic analysis failed")
             return 1
         
         return 0

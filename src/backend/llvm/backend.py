@@ -31,21 +31,32 @@ logger = get_logger(__name__)
 _llvm_initialized = False
 
 def _init_llvm() -> None:
-    """Initialize LLVM targets (idempotent)."""
+    """Initialize LLVM targets (idempotent).
+    
+    Note: In newer versions of llvmlite, initialization is automatic.
+    We still call these for compatibility with older versions.
+    """
     global _llvm_initialized
     if _llvm_initialized:
         return
     
     try:
-        if hasattr(llvm, 'initialize'):
-            llvm.initialize()
-        if hasattr(llvm, 'initialize_native_target'):
-            llvm.initialize_native_target()
-        if hasattr(llvm, 'initialize_native_asmprinter'):
-            llvm.initialize_native_asmprinter()
+        # These may be deprecated in newer llvmlite versions
+        # The deprecation warnings are expected and can be ignored
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            if hasattr(llvm, 'initialize'):
+                llvm.initialize()
+            if hasattr(llvm, 'initialize_native_target'):
+                llvm.initialize_native_target()
+            if hasattr(llvm, 'initialize_native_asmprinter'):
+                llvm.initialize_native_asmprinter()
         _llvm_initialized = True
     except Exception as e:
-        logger.warning(f"LLVM initialization warning: {e}")
+        # Only log unexpected errors, not deprecation warnings
+        if "deprecated" not in str(e).lower():
+            logger.warning(f"LLVM initialization warning: {e}")
 
 
 class LLVMBackend:

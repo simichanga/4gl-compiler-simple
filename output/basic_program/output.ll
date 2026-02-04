@@ -10,6 +10,10 @@ declare void @"free"(i8* %".1")
 
 declare i8* @"strcpy"(i8* %".1", i8* %".2")
 
+declare i8* @"memset"(i8* %".1", i32 %".2", i64 %".3")
+
+declare i8* @"memcpy"(i8* %".1", i8* %".2", i64 %".3")
+
 declare void @"display_integer"(i32 %".1")
 
 declare void @"display_float"(double %".1")
@@ -17,6 +21,12 @@ declare void @"display_float"(double %".1")
 declare void @"display_string"(i8* %".1")
 
 declare void @"newline"()
+
+declare i32 @"read_integer"()
+
+declare double @"read_float"()
+
+declare void @"read_string"(i8* %".1", i32 %".2")
 
 define i32 @"add"(i32 %".1", i32 %".2")
 {
@@ -51,10 +61,10 @@ entry:
   %".7" = trunc i32 4 to i8
   %".8" = getelementptr [20 x i8], [20 x i8]* %"name", i32 0, i32 0
   store i8 %".7", i8* %".8"
-  %".10" = bitcast [17 x i8]* @"str.-401922943510848134" to i8*
+  %".10" = bitcast [17 x i8]* @"str.4683176444459145765" to i8*
   call void @"display_string"(i8* %".10")
   call void @"newline"()
-  %".13" = bitcast [5 x i8]* @"str.-8384455295871465406" to i8*
+  %".13" = bitcast [5 x i8]* @"str.6319386511640798711" to i8*
   call void @"display_string"(i8* %".13")
   %".15" = load i32, i32* %"i"
   call void @"display_integer"(i32 %".15")
@@ -64,7 +74,7 @@ entry:
   %".20" = icmp sgt i32 %".18", %".19"
   br i1 %".20", label %"then", label %"else"
 then:
-  %".22" = bitcast [13 x i8]* @"str.1668323473826377696" to i8*
+  %".22" = bitcast [13 x i8]* @"str.-6834711820987721140" to i8*
   call void @"display_string"(i8* %".22")
   call void @"newline"()
   %".25" = load i32, i32* %"i"
@@ -73,7 +83,7 @@ then:
   store i32 %".27", i32* %"i"
   br label %"ifmerge"
 else:
-  %".30" = bitcast [22 x i8]* @"str.-726889234842021603" to i8*
+  %".30" = bitcast [22 x i8]* @"str.-1579002090805792450" to i8*
   call void @"display_string"(i8* %".30")
   call void @"newline"()
   br label %"ifmerge"
@@ -85,7 +95,7 @@ for_cond:
   %".37" = icmp sle i32 %".36", 5
   br i1 %".37", label %"for_body", label %"for_exit"
 for_body:
-  %".39" = bitcast [17 x i8]* @"str.1219175562173428895" to i8*
+  %".39" = bitcast [17 x i8]* @"str.6377339370101866301" to i8*
   call void @"display_string"(i8* %".39")
   %".41" = load i32, i32* %"i"
   call void @"display_integer"(i32 %".41")
@@ -106,7 +116,7 @@ while_body:
   %".53" = load i32, i32* %"j"
   %".54" = sub i32 %".53", 1
   store i32 %".54", i32* %"j"
-  %".56" = bitcast [12 x i8]* @"str.7899116885764632362" to i8*
+  %".56" = bitcast [12 x i8]* @"str.-1555811240629373845" to i8*
   call void @"display_string"(i8* %".56")
   %".58" = load i32, i32* %"j"
   call void @"display_integer"(i32 %".58")
@@ -117,9 +127,9 @@ while_exit:
   ret i32 0
 }
 
-@"str.-401922943510848134" = internal constant [17 x i8] c"Starting program\00"
-@"str.-8384455295871465406" = internal constant [5 x i8] c"i = \00"
-@"str.1668323473826377696" = internal constant [13 x i8] c"i is greater\00"
-@"str.-726889234842021603" = internal constant [22 x i8] c"j is greater or equal\00"
-@"str.1219175562173428895" = internal constant [17 x i8] c"Loop iteration: \00"
-@"str.7899116885764632362" = internal constant [12 x i8] c"Countdown: \00"
+@"str.4683176444459145765" = internal constant [17 x i8] c"Starting program\00"
+@"str.6319386511640798711" = internal constant [5 x i8] c"i = \00"
+@"str.-6834711820987721140" = internal constant [13 x i8] c"i is greater\00"
+@"str.-1579002090805792450" = internal constant [22 x i8] c"j is greater or equal\00"
+@"str.6377339370101866301" = internal constant [17 x i8] c"Loop iteration: \00"
+@"str.-1555811240629373845" = internal constant [12 x i8] c"Countdown: \00"
