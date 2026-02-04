@@ -138,12 +138,22 @@ class Compiler:
         """Perform lexical analysis on source code."""
         self.lexer = Lexer(source_code)
         tokens = self.lexer.tokenize()
+        # Collect lexer diagnostics into compiler structured diagnostics
+        try:
+            self.last_diagnostics_structured.extend(getattr(self.lexer, 'diagnostics', []))
+        except Exception:
+            pass
         return tokens
     
     def syntax_analysis(self, tokens: List[Token]) -> Program:
         """Perform syntax analysis on tokens to generate AST."""
         self.parser = Parser(tokens)
         self.ast = self.parser.parse()
+        # Collect parser diagnostics into compiler structured diagnostics
+        try:
+            self.last_diagnostics_structured.extend(getattr(self.parser, 'diagnostics', []))
+        except Exception:
+            pass
         return self.ast
     
     def export_tokens_json(self, tokens: List[Token]) -> str:

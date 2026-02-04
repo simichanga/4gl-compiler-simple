@@ -2,6 +2,11 @@
 """This module implements a lexer for the 4GL language."""
 from typing import Dict, List
 
+from src.diagnostics import Diagnostic
+from src.logging_config import get_logger
+
+logger = get_logger(__name__)
+
 from .tokens import Token, TokenType
 
 
@@ -44,6 +49,8 @@ class Lexer:
         self.line: int = 1
         self.column: int = 1
         self.tokens: List[Token] = []
+        # Structured diagnostics collected during lexing
+        self.diagnostics: List[Dict] = []
 
     def current_char(self) -> str | None:
         if self.pos >= len(self.source):
@@ -82,14 +89,24 @@ class Lexer:
         elif current == "{":
             # Block comment
             self.advance()
+            closed = False
             while True:
                 current = self.current_char()
                 if not current:
                     break
                 if current == "}":
                     self.advance()
+                    closed = True
                     break
                 self.advance()
+            if not closed:
+                msg = "Unterminated block comment"
+                diag = Diagnostic('ERROR', msg, metadata={'event': 'unterminated_block_comment'})
+                self.diagnostics.append(diag.to_dict())
+                try:
+                    logger.warning(msg, extra={'diagnostic': diag.to_dict()})
+                except Exception:
+                    pass
 
     def read_number(self) -> Token:
         """Read a numeric token from the input.
@@ -272,9 +289,14 @@ class Lexer:
                 self.tokens.append(Token(TokenType.COMMA, ",", start_line, start_col))
                 self.advance()
             else:
-                raise SyntaxError(
-                    f"Unexpected character '{current}' at {start_line}:{start_col}"
-                )
+                    msg = f"Unexpected character '{current}' at {start_line}:{start_col}"
+                    diag = Diagnostic('ERROR', msg, metadata={'char': current, 'line': start_line, 'column': start_col})
+                    self.diagnostics.append(diag.to_dict())
+                    try:
+                        logger.warning(msg, extra={'diagnostic': diag.to_dict()})
+                    except Exception:
+                        pass
+                    raise SyntaxError(msg)
 
         # Append EOF token to simplify parser logic (parser expects a final token)
         eof_line = self.line
