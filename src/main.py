@@ -11,6 +11,7 @@ import sys
 import os
 import json
 import logging
+from src.logging_config import configure_logging, get_logger
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Union
 from dataclasses import is_dataclass, asdict
@@ -327,10 +328,9 @@ def main():
     cli = CommandLineInterface()
     args = cli.parse_args()
 
-    # Configure logging
-    log_level = logging.DEBUG if getattr(args, 'verbose', False) else logging.INFO
-    logging.basicConfig(level=log_level, format='%(levelname)s: %(message)s')
-    logger = logging.getLogger(__name__)
+    # Configure structured logging
+    configure_logging(getattr(args, 'verbose', False))
+    logger = get_logger(__name__)
     
     # Handle version flag
     if args.version:
