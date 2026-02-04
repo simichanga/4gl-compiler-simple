@@ -249,11 +249,9 @@ class CodeGenerator:
                         arr_size = v.size
                         break
 
-                if arr_size:
-                    int_size = int(arr_size) if isinstance(arr_size, str) else arr_size
-                    return_type = ir.ArrayType(ir.IntType(8), int_size)
-                else:
-                    return_type = ir.PointerType(ir.IntType(8))
+                # Use heap-allocated pointer return for CHAR to ensure
+                # a consistent, stable ABI (caller receives i8*).
+                return_type = ir.PointerType(ir.IntType(8))
             else:
                 return_type = ir.IntType(32)
 
@@ -548,10 +546,27 @@ class CodeGenerator:
                         src_ptr = None
                         if name in self.locals:
                             var_ptr = self.locals[name]
-                            src_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+                            # If local is an array alloca ([N x i8]*), bitcast to i8*
+                            try:
+                                pointee = getattr(var_ptr.type, 'pointee', None)
+                            except Exception:
+                                pointee = None
+
+                            if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'ArrayType':
+                                src_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+                            else:
+                                # If local is an alloca of i8* (i8**), load it to get i8*
+                                src_ptr = self.builder.load(var_ptr)
                         elif name in self.globals:
                             var_ptr = self.globals[name]
-                            src_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+                            try:
+                                pointee = getattr(var_ptr.type, 'pointee', None)
+                            except Exception:
+                                pointee = None
+                            if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'ArrayType':
+                                src_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+                            else:
+                                src_ptr = self.builder.load(var_ptr)
 
                         if src_ptr is not None:
                             size_int = int(var_size) if isinstance(var_size, str) else var_size
@@ -560,6 +575,7 @@ class CodeGenerator:
                             heap_i8 = self.builder.bitcast(heap_ptr, ir.PointerType(ir.IntType(8)))
                             self.builder.call(self.strcpy, [heap_i8, src_ptr])
                             self.builder.ret(heap_i8)
+                            return
 
             # Fallback: normal return
             ret_value = self._generate_expression(stmt.expression)
@@ -595,6 +611,7 @@ class CodeGenerator:
                                 heap_i8 = self.builder.bitcast(heap_ptr, ir.PointerType(ir.IntType(8)))
                                 self.builder.call(self.strcpy, [heap_i8, src_ptr])
                                 self.builder.ret(heap_i8)
+                                return
 
             self.builder.ret(ret_value)
         else:
@@ -801,6 +818,10 @@ class CodeGenerator:
             init_val = ir.Constant(llvm_type, 0)
 
         self.builder.store(init_val, ptr)
+        # Record variable type/size for codegen helpers
+        if not hasattr(self, 'variable_types'):
+            self.variable_types = {}
+        self.variable_types[var_decl.name] = (var_decl.type_name, var_decl.size)
         return ptr
     
     def _get_llvm_type(self, type_name: str, size: Optional[int] = None) -> ir.Type:
