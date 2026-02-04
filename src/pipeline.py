@@ -296,12 +296,12 @@ class CompilationPipeline:
                 errors.append(Diagnostic(
                     severity="ERROR",
                     message=sem_err.message,
-                    line=sem_err.line,
-                    column=sem_err.column,
                     metadata={
                         "stage": "semantic",
                         "kind": sem_err.kind.name,
                         "symbol": sem_err.symbol_name,
+                        "line": sem_err.line,
+                        "column": sem_err.column,
                     }
                 ))
             

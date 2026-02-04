@@ -333,6 +333,18 @@ Examples:
         )
         
         self.parser.add_argument(
+            '--semantic-only',
+            action='store_true',
+            help='Stop after semantic analysis and report type information'
+        )
+        
+        self.parser.add_argument(
+            '--use-pipeline',
+            action='store_true',
+            help='Use the new compilation pipeline (experimental)'
+        )
+        
+        self.parser.add_argument(
             '--verbose', '-v',
             action='store_true',
             help='Enable verbose output'
@@ -375,6 +387,161 @@ Examples:
         self.parser.print_help()
 
 
+def _run_new_pipeline(
+    source_code: str,
+    args,
+    output_base,
+    file_processor,
+    logger,
+    semantic_only: bool = False,
+    compile_code: bool = False,
+    dump_tokens: bool = False,
+    dump_ast: bool = False
+) -> int:
+    """
+    Run compilation using the new pipeline architecture.
+    
+    This function uses src/pipeline.py which orchestrates:
+    lex -> parse -> semantic -> codegen -> emit stages.
+    """
+    from src.pipeline import CompilationPipeline, PipelineStage, compile_source
+    
+    if args.verbose:
+        print("Using new compilation pipeline...")
+    
+    # Determine which stage to stop at
+    if semantic_only:
+        stop_after = PipelineStage.SEMANTIC
+    elif compile_code:
+        stop_after = PipelineStage.CODEGEN
+    else:
+        # Just running for tokens/AST
+        stop_after = PipelineStage.PARSE
+    
+    # Run the pipeline
+    result = compile_source(source_code, stop_after=stop_after)
+    
+    # Report stage timings in verbose mode
+    if args.verbose:
+        print("\nPipeline Stage Timings:")
+        for stage, stage_result in result.stages.items():
+            status = "✓" if stage_result.success else "✗"
+            print(f"  {status} {stage.name}: {stage_result.duration_ms:.2f}ms")
+        print(f"  Total: {result.total_duration_ms:.2f}ms\n")
+    
+    # Collect and report errors/warnings
+    all_errors = result.all_errors
+    if all_errors:
+        sev_map = {'INFO': 1, 'WARNING': 2, 'ERROR': 3}
+        min_sev = getattr(args, 'min_severity', 'WARNING') or 'WARNING'
+        min_val = sev_map.get(min_sev.upper(), 2)
+        
+        for diag in all_errors:
+            sev = diag.severity.upper()
+            if sev_map.get(sev, 2) >= min_val:
+                if sev == 'ERROR':
+                    logger.error(diag.message)
+                else:
+                    logger.warning(diag.message)
+        
+        # Fail-fast based on CLI flags
+        has_error = any(d.severity.upper() == 'ERROR' for d in all_errors)
+        has_warning = any(d.severity.upper() == 'WARNING' for d in all_errors)
+        
+        if getattr(args, 'fail_on_error', False) and has_error:
+            logger.error('Failing due to errors (--fail-on-error set)')
+            return 2
+        if getattr(args, 'fail_on_warning', False) and has_warning:
+            logger.error('Failing due to warnings (--fail-on-warning set)')
+            return 3
+    
+    # Handle dump-tokens
+    if dump_tokens and result.tokens:
+        tokens_json = json.dumps(
+            [{'type': t.type.name, 'value': t.value, 'line': t.line, 'column': t.column} 
+             for t in result.tokens],
+            indent=2
+        )
+        tokens_file = output_base / "tokens.json"
+        file_processor.write_json(tokens_json, str(tokens_file))
+        if args.verbose:
+            print(f"Tokens dumped to: {tokens_file}")
+    
+    # Handle dump-ast
+    if dump_ast and result.ast:
+        from dataclasses import asdict
+        ast_json = json.dumps(asdict(result.ast), indent=2, default=str)
+        ast_file = output_base / "ast.json"
+        file_processor.write_json(ast_json, str(ast_file))
+        if args.verbose:
+            print(f"AST dumped to: {ast_file}")
+    
+    # Handle semantic-only output
+    if semantic_only:
+        print("\n" + "="*50)
+        print("SEMANTIC ANALYSIS RESULTS")
+        print("="*50)
+        
+        if result.symbols:
+            print("\nSymbol Table (Global Scope):")
+            # Access global scope through the proper API
+            try:
+                from src.semantic.symbols import Scope
+                global_scope = result.symbols.global_scope
+                if hasattr(global_scope, '_symbols'):
+                    for name, symbol in global_scope._symbols.items():
+                        type_str = str(getattr(symbol, 'declared_type', None) or 'unknown')
+                        kind_str = symbol.symbol_kind if hasattr(symbol, 'symbol_kind') else 'unknown'
+                        print(f"  {name}: {type_str} ({kind_str})")
+                else:
+                    print("  (No symbols)")
+            except Exception as e:
+                # Fallback for different symbol table structure
+                print(f"  (Unable to display symbols: {e})")
+        
+        if result.types:
+            print("\nType Registry:")
+            try:
+                # Show built-in types
+                print("  Built-in: INTEGER, SMALLINT, FLOAT, DATE, STRING, VOID")
+                # Show user-defined types if any
+                if hasattr(result.types, '_named_types') and result.types._named_types:
+                    print("  User-defined:")
+                    for type_name in result.types._named_types:
+                        print(f"    {type_name}")
+            except (AttributeError, TypeError):
+                print("  (Unable to display types)")
+        
+        if result.success:
+            print("\n✓ Semantic analysis passed")
+        else:
+            print("\n✗ Semantic analysis failed")
+            return 1
+        
+        return 0
+    
+    # Handle compile output
+    if compile_code and result.ir_text:
+        output_file = args.output_file or str(output_base / "output.ll")
+        file_processor.write_output(result.ir_text, output_file)
+        if args.verbose:
+            print(f"LLVM IR written to: {output_file}")
+    
+    # Print summary
+    if args.verbose:
+        print("\n" + "="*50)
+        print("COMPILATION SUMMARY")
+        print("="*50)
+        print(f"Success: {result.success}")
+        if result.tokens:
+            print(f"Tokens: {len(result.tokens)}")
+        print(f"AST: {'generated' if result.ast else 'not generated'}")
+        print(f"Symbols: {'populated' if result.symbols else 'not populated'}")
+        print(f"IR: {'generated' if result.ir_text else 'not generated'}")
+    
+    return 0 if result.success else 1
+
+
 def main():
     """Main entry point for the compiler."""
     cli = CommandLineInterface()
@@ -403,9 +570,11 @@ def main():
     dump_tokens = args.dump_tokens or args.dump_all
     dump_ast = args.dump_ast or args.dump_all
     compile_code = args.compile
+    semantic_only = getattr(args, 'semantic_only', False)
+    use_pipeline = getattr(args, 'use_pipeline', False)
     
-    if not (dump_tokens or dump_ast or compile_code):
-        print("No action specified. Use --dump-tokens, --dump-ast, --dump-all, or --compile")
+    if not (dump_tokens or dump_ast or compile_code or semantic_only):
+        print("No action specified. Use --dump-tokens, --dump-ast, --dump-all, --compile, or --semantic-only")
         cli.print_help()
         return 1
     
@@ -432,6 +601,14 @@ def main():
         
         if args.verbose:
             print(f"Output directory: {output_base}")
+        
+        # Use new pipeline if requested
+        if use_pipeline or semantic_only:
+            return _run_new_pipeline(
+                source_code, args, output_base, file_processor, logger,
+                semantic_only=semantic_only, compile_code=compile_code,
+                dump_tokens=dump_tokens, dump_ast=dump_ast
+            )
         
         # Run compilation pipeline if we need tokens, AST, or both
         result = None
