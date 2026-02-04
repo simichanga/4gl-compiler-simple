@@ -10,6 +10,7 @@ import argparse
 import sys
 import os
 import json
+import logging
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Union
 from dataclasses import is_dataclass, asdict
@@ -59,6 +60,8 @@ class Compiler:
         self.lexer: Optional[Lexer] = None
         self.parser: Optional[Parser] = None
         self.ast: Optional[Program] = None
+        # Diagnostics from codegen (populated by compile_to_ir)
+        self.last_diagnostics: List[str] = []
         
     def compile(self, source_code: str) -> Dict[str, Any]:
         """
@@ -114,6 +117,11 @@ class Compiler:
         codegen = CodeGenerator()
         codegen.include_runtime_impl = standalone  # Only include runtime impl for standalone testing
         module = codegen.generate_code(ast)
+        # Collect diagnostics from codegen (non-fatal warnings/errors)
+        try:
+            self.last_diagnostics = codegen.get_diagnostics()
+        except Exception:
+            self.last_diagnostics = []
         
         return str(module)
     
@@ -318,6 +326,11 @@ def main():
     """Main entry point for the compiler."""
     cli = CommandLineInterface()
     args = cli.parse_args()
+
+    # Configure logging
+    log_level = logging.DEBUG if getattr(args, 'verbose', False) else logging.INFO
+    logging.basicConfig(level=log_level, format='%(levelname)s: %(message)s')
+    logger = logging.getLogger(__name__)
     
     # Handle version flag
     if args.version:
@@ -394,6 +407,12 @@ def main():
             # Use standalone mode if explicitly requested, otherwise generate linkable IR
             standalone = getattr(args, 'standalone', False)
             ir_code = compiler.compile_to_ir(source_code, standalone=standalone)
+            # Surface diagnostics if any
+            diagnostics = getattr(compiler, 'last_diagnostics', []) or []
+            if diagnostics:
+                logger.warning("Code generation produced diagnostics:")
+                for d in diagnostics:
+                    logger.warning(f"  - {d}")
             
             # Create compiler engine
             engine = CompilationEngine()
