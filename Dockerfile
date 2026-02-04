@@ -30,6 +30,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY src/ ./src/
 COPY typings/ ./typings/
 COPY test_cases/ ./test_cases/
+COPY tests/ ./tests/
 
 # Copy build scripts
 COPY scripts/ ./scripts/
