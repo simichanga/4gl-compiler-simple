@@ -320,6 +320,17 @@ Examples:
             action='store_true',
             help='Enable verbose output'
         )
+        self.parser.add_argument(
+            '--fail-on-warning',
+            action='store_true',
+            help='Treat warnings as fatal and exit non-zero'
+        )
+
+        self.parser.add_argument(
+            '--fail-on-error',
+            action='store_true',
+            help='Treat errors as fatal and exit non-zero'
+        )
         
         self.parser.add_argument(
             '--version',
@@ -425,12 +436,25 @@ def main():
             # Use standalone mode if explicitly requested, otherwise generate linkable IR
             standalone = getattr(args, 'standalone', False)
             ir_code = compiler.compile_to_ir(source_code, standalone=standalone)
-            # Surface diagnostics if any
-            diagnostics = getattr(compiler, 'last_diagnostics', []) or []
-            if diagnostics:
-                logger.warning("Code generation produced diagnostics:")
-                for d in diagnostics:
-                    logger.warning(f"  - {d}")
+            # Surface structured diagnostics if any
+            diagnostics_struct = getattr(compiler, 'last_diagnostics_structured', []) or []
+            if diagnostics_struct:
+                logger.warning("Code generation produced diagnostics", extra={"count": len(diagnostics_struct)})
+                for d in diagnostics_struct:
+                    sev = d.get('severity', 'WARNING')
+                    msg = d.get('message', '')
+                    logger_method = logger.error if sev.upper() == 'ERROR' else logger.warning
+                    logger_method(msg, extra={"diagnostic": d})
+
+                # Fail-fast behavior based on CLI flags
+                has_error = any(d.get('severity', '').upper() == 'ERROR' for d in diagnostics_struct)
+                has_warning = any(d.get('severity', '').upper() == 'WARNING' for d in diagnostics_struct)
+                if getattr(args, 'fail_on_error', False) and has_error:
+                    logger.error('Failing due to diagnostics (errors present and --fail-on-error set)')
+                    return 2
+                if getattr(args, 'fail_on_warning', False) and has_warning:
+                    logger.error('Failing due to diagnostics (warnings present and --fail-on-warning set)')
+                    return 3
             
             # Create compiler engine
             engine = CompilationEngine()
