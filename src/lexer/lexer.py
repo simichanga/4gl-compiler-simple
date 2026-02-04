@@ -276,5 +276,8 @@ class Lexer:
                     f"Unexpected character '{current}' at {start_line}:{start_col}"
                 )
 
-        # Don't append EOF token, as tests don't expect it
+        # Append EOF token to simplify parser logic (parser expects a final token)
+        eof_line = self.line
+        eof_col = self.column
+        self.tokens.append(Token(TokenType.EOF, "", eof_line, eof_col))
         return self.tokens

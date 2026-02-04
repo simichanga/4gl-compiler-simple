@@ -115,6 +115,13 @@ class CodeGenerator:
             [ir.PointerType(ir.IntType(8))]
         )
         self.free = ir.Function(self.module, free_type, 'free')
+
+        # strcpy declaration for string assignment
+        strcpy_type = ir.FunctionType(
+            ir.PointerType(ir.IntType(8)),
+            [ir.PointerType(ir.IntType(8)), ir.PointerType(ir.IntType(8))]
+        )
+        self.strcpy = ir.Function(self.module, strcpy_type, 'strcpy')
         
         # 4GL-specific runtime functions
         self._declare_4gl_runtime()
@@ -191,42 +198,118 @@ class CodeGenerator:
     def _generate_function_def(self, func_def: FunctionDef) -> None:
         """Generate LLVM function from function definition."""
         
-        # Map parameter types
+        # Resolve parameter types from any local DEFINEs (parser may not
+        # always merge them). Build a name->(type,size) map from locals.
+        local_type_map = {v.name: (v.type_name, v.size) for v in func_def.locals}
+
+        for p in func_def.params:
+            if not p.type_name and p.name in local_type_map:
+                p.type_name, p.size = local_type_map[p.name]
+
+        # Map parameter types for function signature. Use i8* for CHAR arrays
+        # because LLVM function parameters can't be array types directly.
         param_types = []
         for param in func_def.params:
-            llvm_type = self._get_llvm_type(param.type_name, param.size)
+            if param.type_name == 'CHAR' and param.size:
+                llvm_type = ir.PointerType(ir.IntType(8))
+            else:
+                llvm_type = self._get_llvm_type(param.type_name, param.size)
             param_types.append(llvm_type)
-        
-        # Determine return type (void for now, can be enhanced later)
+
+        # Determine return type: if any RETURN has an expression, try to infer
+        # CHAR returns (as i8*) or default to i32. Otherwise void.
+        has_return_expr = any(
+            isinstance(stmt, ReturnStatement) and stmt.expression is not None
+            for stmt in func_def.body
+        )
+
         return_type = ir.VoidType()
-        
+        if has_return_expr:
+            # Look for a RETURN of a variable with CHAR type
+            ret_char = False
+            for stmt in func_def.body:
+                if isinstance(stmt, ReturnStatement) and stmt.expression is not None:
+                    expr = stmt.expression
+                    if isinstance(expr, Variable):
+                        # check params and locals for type
+                        for v in func_def.params + func_def.locals:
+                            if v.name == expr.name and v.type_name == 'CHAR':
+                                ret_char = True
+                                break
+                    if ret_char:
+                        break
+
+            if ret_char:
+                # If the function returns a CHAR variable that is a local array,
+                # prefer returning the array type so the `ret` matches the signature.
+                # Otherwise return an i8* pointer.
+                arr_size = None
+                for v in func_def.params + func_def.locals:
+                    if v.name == expr.name and v.type_name == 'CHAR':
+                        arr_size = v.size
+                        break
+
+                if arr_size:
+                    int_size = int(arr_size) if isinstance(arr_size, str) else arr_size
+                    return_type = ir.ArrayType(ir.IntType(8), int_size)
+                else:
+                    return_type = ir.PointerType(ir.IntType(8))
+            else:
+                return_type = ir.IntType(32)
+
         # Create function
         func_type = ir.FunctionType(return_type, param_types)
         function = ir.Function(self.module, func_type, func_def.name)
         self.functions[func_def.name] = function
-        
+
         # Create entry block
         entry_block = function.append_basic_block("entry")
         self.builder = ir.IRBuilder(entry_block)
-        
+
+        # Remember current function return type for nested generators
+        self.current_function_return_type = return_type
+
         # Store parameters as local variables
         self.locals = {}
+        self.variable_types = {}
         for i, (param, arg) in enumerate(zip(func_def.params, function.args)):
-            param_var = self._allocate_variable(param)
-            self.builder.store(arg, param_var)
-            self.locals[param.name] = param_var
-        
-        # Allocate local variables
+            if param.type_name == 'CHAR' and param.size:
+                # allocate an i8* local and store the incoming pointer
+                ptr_type = ir.PointerType(ir.IntType(8))
+                param_ptr = self.builder.alloca(ptr_type, name=param.name)
+                self.locals[param.name] = param_ptr
+                self.variable_types[param.name] = (param.type_name, param.size)
+                self.builder.store(arg, param_ptr)
+            else:
+                param_var = self._allocate_variable(param)
+                self.builder.store(arg, param_var)
+                self.locals[param.name] = param_var
+
+        # Allocate remaining local variables
         for local_var in func_def.locals:
+            # avoid re-allocating parameters handled above
+            if local_var.name in self.locals:
+                continue
             self._allocate_variable(local_var)
-        
+
         # Generate function body
         for statement in func_def.body:
             self._generate_statement(statement)
-        
+
         # Add return if not present
         if not self.builder.block.is_terminated:
-            self.builder.ret_void()
+            if isinstance(return_type, ir.VoidType):
+                self.builder.ret_void()
+            else:
+                # Return zero or null for non-void returns
+                if isinstance(return_type, ir.PointerType):
+                    null_ptr = ir.Constant(return_type, None)
+                    self.builder.ret(null_ptr)
+                else:
+                    self.builder.ret(ir.Constant(return_type, 0))
+
+        # Clear current function return type
+        self.current_function_return_type = None
     
     def _generate_statement(self, statement) -> None:
         """Generate code for a statement."""
@@ -269,6 +352,42 @@ class CodeGenerator:
             self.globals[stmt.variable] = var_ptr
         
         # Store the value
+        # Heuristic: if the destination is an array alloca (CHAR array), handle
+        # pointer copy (strcpy) or integer->char conversion into element 0.
+        try:
+            pointee = getattr(var_ptr.type, 'pointee', None)
+            is_array = pointee is not None and getattr(pointee, '__class__', None) and pointee.__class__.__name__ == 'ArrayType'
+        except Exception:
+            is_array = False
+
+        if is_array:
+            # If RHS is a pointer (string/char*), use strcpy
+            if isinstance(value.type, ir.PointerType):
+                dest_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+                self.builder.call(self.strcpy, [dest_ptr, value])
+                return
+            # If RHS is integer-like, truncate to i8 and store into first element
+            if hasattr(value.type, 'width'):
+                trunc_val = self.builder.trunc(value, ir.IntType(8))
+                elem_ptr = self.builder.gep(var_ptr, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), 0)])
+                self.builder.store(trunc_val, elem_ptr)
+                return
+
+        # Fallback: if variable_types says it's CHAR, handle similarly
+        if stmt.variable in self.variable_types:
+            var_type, var_size = self.variable_types[stmt.variable]
+            if var_type == 'CHAR' and var_size:
+                if isinstance(value.type, ir.PointerType):
+                    dest_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+                    self.builder.call(self.strcpy, [dest_ptr, value])
+                    return
+                if hasattr(value.type, 'width'):
+                    trunc_val = self.builder.trunc(value, ir.IntType(8))
+                    elem_ptr = self.builder.gep(var_ptr, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), 0)])
+                    self.builder.store(trunc_val, elem_ptr)
+                    return
+
+        # Default store
         self.builder.store(value, var_ptr)
     
     def _generate_display_statement(self, stmt: DisplayStatement) -> None:
@@ -419,7 +538,64 @@ class CodeGenerator:
         """Generate code for RETURN statement."""
         
         if stmt.expression:
+            # If returning a CHAR local/array, always copy to heap and return i8*
+            if isinstance(stmt.expression, Variable):
+                name = stmt.expression.name
+                if name in self.variable_types:
+                    var_type, var_size = self.variable_types[name]
+                    if var_type == 'CHAR' and var_size:
+                        # get source pointer
+                        src_ptr = None
+                        if name in self.locals:
+                            var_ptr = self.locals[name]
+                            src_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+                        elif name in self.globals:
+                            var_ptr = self.globals[name]
+                            src_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+
+                        if src_ptr is not None:
+                            size_int = int(var_size) if isinstance(var_size, str) else var_size
+                            total = self.builder.add(ir.Constant(ir.IntType(64), size_int), ir.Constant(ir.IntType(64), 1))
+                            heap_ptr = self.builder.call(self.malloc, [total])
+                            heap_i8 = self.builder.bitcast(heap_ptr, ir.PointerType(ir.IntType(8)))
+                            self.builder.call(self.strcpy, [heap_i8, src_ptr])
+                            self.builder.ret(heap_i8)
+
+            # Fallback: normal return
             ret_value = self._generate_expression(stmt.expression)
+
+            # If we ended up with an aggregate (array) value for a CHAR
+            # local, convert to an i8* by copying to the heap and returning
+            # the heap pointer (safe across returns).
+            if isinstance(stmt.expression, Variable):
+                name = stmt.expression.name
+                if name in self.variable_types:
+                    var_type, var_size = self.variable_types[name]
+                    if var_type == 'CHAR' and var_size:
+                        # If ret_value is an aggregate array, do heap copy
+                        try:
+                            is_agg = getattr(ret_value.type, '__class__', None).__name__ == 'ArrayType'
+                        except Exception:
+                            is_agg = False
+
+                        if is_agg:
+                            # get source pointer from local or global
+                            src_ptr = None
+                            if name in self.locals:
+                                var_ptr = self.locals[name]
+                                src_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+                            elif name in self.globals:
+                                var_ptr = self.globals[name]
+                                src_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+
+                            if src_ptr is not None:
+                                size_int = int(var_size) if isinstance(var_size, str) else var_size
+                                total = self.builder.add(ir.Constant(ir.IntType(64), size_int), ir.Constant(ir.IntType(64), 1))
+                                heap_ptr = self.builder.call(self.malloc, [total])
+                                heap_i8 = self.builder.bitcast(heap_ptr, ir.PointerType(ir.IntType(8)))
+                                self.builder.call(self.strcpy, [heap_i8, src_ptr])
+                                self.builder.ret(heap_i8)
+
             self.builder.ret(ret_value)
         else:
             self.builder.ret_void()
@@ -451,23 +627,50 @@ class CodeGenerator:
         left = self._generate_expression(expr.left)
         right = self._generate_expression(expr.right)
         
-        # For prototyping, assume integer operations
-        if expr.operator in ['+', '-', '*', '/']:
-            if expr.operator == '+':
+        # Normalize operator (strip whitespace) and assume integer operations
+        op = expr.operator.strip()
+        if op in ['+', '-', '*', '/']:
+            if op == '+':
                 return self.builder.add(left, right)
-            elif expr.operator == '-':
+            elif op == '-':
                 return self.builder.sub(left, right)
-            elif expr.operator == '*':
+            elif op == '*':
                 return self.builder.mul(left, right)
-            elif expr.operator == '/':
+            elif op == '/':
                 return self.builder.sdiv(left, right)
-        elif expr.operator in ['<', '>', '<=', '>=', '==', '<>']:
+
+        if op in ['<', '>', '<=', '>=', '==', '<>']:
+            # If one side is a pointer to i8 (CHAR) and the other is integer,
+            # load the first element of the char pointer and compare as integers.
+            try:
+                ltype = getattr(left, 'type', None)
+                rtype = getattr(right, 'type', None)
+            except Exception:
+                ltype = rtype = None
+
+            # Helper to load from i8* to an i32 for comparison
+            def _load_char_as_int(ptr_val):
+                # load i8 from pointer and zext to i32
+                loaded = self.builder.load(ptr_val)
+                return self.builder.zext(loaded, ir.IntType(32))
+
+            # Normalize mismatched pointer/int comparisons
+            if getattr(ltype, 'pointee', None) is not None and getattr(getattr(ltype, 'pointee'), 'width', None) == 8 and isinstance(rtype, ir.IntType):
+                left = _load_char_as_int(left)
+                right = self.builder.zext(right, ir.IntType(32)) if getattr(right, 'width', None) != 32 else right
+            elif getattr(rtype, 'pointee', None) is not None and getattr(getattr(rtype, 'pointee'), 'width', None) == 8 and isinstance(ltype, ir.IntType):
+                right = _load_char_as_int(right)
+                left = self.builder.zext(left, ir.IntType(32)) if getattr(left, 'width', None) != 32 else left
+
             op_map = {
-                '<': ' < ', '>': ' > ', '<=': '<=', '>=': '>=',
+                '<': '<', '>': '>', '<=': '<=', '>=': '>=',
                 '==': '==', '<>': '!='
             }
-            return self.builder.icmp_signed(op_map[expr.operator], left, right)
-        elif expr.operator in ['AND', 'OR']:
+            key = op
+            if key not in op_map:
+                raise NotImplementedError(f"Comparison operator {expr.operator!r} not supported")
+            return self.builder.icmp_signed(op_map[key], left, right)
+        elif op in ['AND', 'OR']:
             # Convert to i1 for logical operations
             left_bool = self.builder.icmp_signed('!=', left, ir.Constant(ir.IntType(32), 0))
             right_bool = self.builder.icmp_signed('!=', right, ir.Constant(ir.IntType(32), 0))
@@ -516,7 +719,40 @@ class CodeGenerator:
     
     def _generate_variable_access(self, expr: Variable) -> ir.Value:
         """Generate code for variable access."""
-        
+        # Handle CHAR arrays and pointer parameters specially
+        if expr.name in self.variable_types:
+            var_type, var_size = self.variable_types[expr.name]
+            if var_type == 'CHAR' and var_size:
+                # Local variable
+                if expr.name in self.locals:
+                    var_ptr = self.locals[expr.name]
+                    # If this alloca points to an ArrayType (e.g., [N x i8]*),
+                    # return a bitcast to i8* (pointer to first element).
+                    try:
+                        pointee = getattr(var_ptr.type, 'pointee', None)
+                    except Exception:
+                        pointee = None
+
+                    if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'ArrayType':
+                        return self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+                    # If this is a pointer-to-pointer (i8**), load to get i8*
+                    if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'PointerType':
+                        loaded = self.builder.load(var_ptr)
+                        return loaded
+                # Global variable
+                if expr.name in self.globals:
+                    var_ptr = self.globals[expr.name]
+                    try:
+                        pointee = getattr(var_ptr.type, 'pointee', None)
+                    except Exception:
+                        pointee = None
+                    if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'ArrayType':
+                        return self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+                    if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'PointerType':
+                        loaded = self.builder.load(var_ptr)
+                        return loaded
+
+        # Fallback: normal load for non-CHAR or unknown variables
         if expr.name in self.locals:
             var_ptr = self.locals[expr.name]
             return self.builder.load(var_ptr)
@@ -546,7 +782,16 @@ class CodeGenerator:
         self.locals[var_decl.name] = ptr
         
         # Initialize with default value
-        if var_decl.type_name in ['INTEGER', 'SMALLINT']:
+        try:
+            is_array = hasattr(llvm_type, 'element') or getattr(llvm_type, '__class__', None).__name__ == 'ArrayType'
+        except Exception:
+            is_array = False
+
+        if is_array:
+            # initialize array with null bytes; var_decl.size may be string
+            size = int(var_decl.size) if isinstance(var_decl.size, str) else var_decl.size
+            init_val = ir.Constant(llvm_type, bytearray(b'\x00' * size))
+        elif var_decl.type_name in ['INTEGER', 'SMALLINT']:
             init_val = ir.Constant(llvm_type, 0)
         elif var_decl.type_name == 'FLOAT':
             init_val = ir.Constant(llvm_type, 0.0)
@@ -554,7 +799,7 @@ class CodeGenerator:
             init_val = ir.Constant(llvm_type, 0)
         else:
             init_val = ir.Constant(llvm_type, 0)
-        
+
         self.builder.store(init_val, ptr)
         return ptr
     
@@ -564,7 +809,8 @@ class CodeGenerator:
         if type_name in self.type_map:
             base_type = self.type_map[type_name]
             if type_name == 'CHAR' and size:
-                return ir.ArrayType(base_type, size)
+                int_size = int(size) if isinstance(size, str) else size
+                return ir.ArrayType(base_type, int_size)
             return base_type
         
         # Default to i32 for unknown types
