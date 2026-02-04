@@ -223,36 +223,39 @@ class CodeGenerator:
             for stmt in func_def.body
         )
 
+        # Infer function return type from RETURN expressions when possible
         return_type = ir.VoidType()
         if has_return_expr:
-            # Look for a RETURN of a variable with CHAR type
-            ret_char = False
+            # Find first RETURN expression
+            ret_expr = None
             for stmt in func_def.body:
                 if isinstance(stmt, ReturnStatement) and stmt.expression is not None:
-                    expr = stmt.expression
-                    if isinstance(expr, Variable):
-                        # check params and locals for type
-                        for v in func_def.params + func_def.locals:
-                            if v.name == expr.name and v.type_name == 'CHAR':
-                                ret_char = True
-                                break
-                    if ret_char:
-                        break
+                    ret_expr = stmt.expression
+                    break
 
-            if ret_char:
-                # If the function returns a CHAR variable that is a local array,
-                # prefer returning the array type so the `ret` matches the signature.
-                # Otherwise return an i8* pointer.
-                arr_size = None
-                for v in func_def.params + func_def.locals:
-                    if v.name == expr.name and v.type_name == 'CHAR':
-                        arr_size = v.size
-                        break
+            inferred = None
+            if ret_expr is not None:
+                # If returning a variable, consult params and locals for its declared type
+                if isinstance(ret_expr, Variable):
+                    for v in func_def.params + func_def.locals:
+                        if v.name == ret_expr.name:
+                            inferred = (v.type_name, v.size)
+                            break
+                # If returning a literal, use literal's type_name
+                elif isinstance(ret_expr, Literal):
+                    inferred = (ret_expr.type_name, None)
 
-                # Use heap-allocated pointer return for CHAR to ensure
-                # a consistent, stable ABI (caller receives i8*).
-                return_type = ir.PointerType(ir.IntType(8))
+            if inferred:
+                tname, tsize = inferred
+                if tname == 'CHAR':
+                    # Standardize on returning a heap-allocated i8* for CHAR
+                    return_type = ir.PointerType(ir.IntType(8))
+                else:
+                    # Map other types via _get_llvm_type
+                    llvm_t = self._get_llvm_type(tname, tsize)
+                    return_type = llvm_t
             else:
+                # Fallback to 32-bit integer
                 return_type = ir.IntType(32)
 
         # Create function
