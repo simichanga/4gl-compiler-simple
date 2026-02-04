@@ -74,9 +74,6 @@ class CodeGenerator:
         self.locals: Dict[str, ir.Value] = {}
         self.functions: Dict[str, ir.Function] = {}
         
-        # Variable type information (name -> (type_name, size))
-        self.variable_types: Dict[str, tuple] = {}
-        
         # Type mappings
         self.type_map: Dict[str, ir.Type] = {
             'INTEGER': ir.IntType(32),
@@ -118,13 +115,6 @@ class CodeGenerator:
             [ir.PointerType(ir.IntType(8))]
         )
         self.free = ir.Function(self.module, free_type, 'free')
-        
-        # strcpy declaration for string assignment
-        strcpy_type = ir.FunctionType(
-            ir.PointerType(ir.IntType(8)),
-            [ir.PointerType(ir.IntType(8)), ir.PointerType(ir.IntType(8))]
-        )
-        self.strcpy = ir.Function(self.module, strcpy_type, 'strcpy')
         
         # 4GL-specific runtime functions
         self._declare_4gl_runtime()
@@ -186,11 +176,8 @@ class CodeGenerator:
         entry_block = main_func.append_basic_block("entry")
         self.builder = ir.IRBuilder(entry_block)
         
-        # Reset locals and variable types for main scope
-        self.locals = {}
-        self.variable_types = {}
-        
         # Allocate space for local variables
+        self.locals = {}
         for local_var in main_block.locals:
             self._allocate_variable(local_var)
         
@@ -204,23 +191,14 @@ class CodeGenerator:
     def _generate_function_def(self, func_def: FunctionDef) -> None:
         """Generate LLVM function from function definition."""
         
-        # Save current locals and variable_types (for nested scope)
-        saved_locals = self.locals
-        saved_variable_types = self.variable_types.copy()
-        
         # Map parameter types
         param_types = []
         for param in func_def.params:
             llvm_type = self._get_llvm_type(param.type_name, param.size)
             param_types.append(llvm_type)
         
-        # Determine return type from return_type attribute or infer from RETURN statements
-        # For now, if function has a RETURN with expression, assume INTEGER return
-        has_return_expr = any(
-            isinstance(stmt, ReturnStatement) and stmt.expression is not None
-            for stmt in func_def.body
-        )
-        return_type = ir.IntType(32) if has_return_expr else ir.VoidType()
+        # Determine return type (void for now, can be enhanced later)
+        return_type = ir.VoidType()
         
         # Create function
         func_type = ir.FunctionType(return_type, param_types)
@@ -231,11 +209,8 @@ class CodeGenerator:
         entry_block = function.append_basic_block("entry")
         self.builder = ir.IRBuilder(entry_block)
         
-        # Reset locals for this function scope
-        self.locals = {}
-        self.variable_types = {}
-        
         # Store parameters as local variables
+        self.locals = {}
         for i, (param, arg) in enumerate(zip(func_def.params, function.args)):
             param_var = self._allocate_variable(param)
             self.builder.store(arg, param_var)
@@ -251,15 +226,7 @@ class CodeGenerator:
         
         # Add return if not present
         if not self.builder.block.is_terminated:
-            # Return appropriate default based on return type
-            if isinstance(function.function_type.return_type, ir.VoidType):
-                self.builder.ret_void()
-            else:
-                self.builder.ret(ir.Constant(function.function_type.return_type, 0))
-        
-        # Restore previous scope
-        self.locals = saved_locals
-        self.variable_types = saved_variable_types
+            self.builder.ret_void()
     
     def _generate_statement(self, statement) -> None:
         """Generate code for a statement."""
@@ -284,36 +251,6 @@ class CodeGenerator:
     def _generate_let_statement(self, stmt: LetStatement) -> None:
         """Generate code for LET statement (variable assignment)."""
         
-        # Check if this is a string assignment to a CHAR variable
-        if stmt.variable in self.variable_types:
-            var_type, var_size = self.variable_types[stmt.variable]
-            if var_type == 'CHAR' and var_size and isinstance(stmt.expression, Literal) and stmt.expression.type_name == 'STRING':
-                # String assignment to CHAR array - use strcpy
-                var_ptr = self.locals[stmt.variable]
-                str_val = stmt.expression.value.strip('"\'')
-                
-                # Create global string constant
-                const_str = ir.Constant(
-                    ir.ArrayType(ir.IntType(8), len(str_val) + 1),
-                    bytearray(str_val.encode('utf-8') + b'\x00')
-                )
-                global_str = ir.GlobalVariable(
-                    self.module, 
-                    const_str.type, 
-                    f"str.{hash(str_val) & 0xFFFFFFFF}"
-                )
-                global_str.linkage = 'internal'
-                global_str.global_constant = True
-                global_str.initializer = const_str
-                
-                # Get i8* pointers for strcpy
-                dest_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
-                src_ptr = self.builder.bitcast(global_str, ir.PointerType(ir.IntType(8)))
-                
-                # Call strcpy
-                self.builder.call(self.strcpy, [dest_ptr, src_ptr])
-                return
-        
         # Evaluate the expression
         value = self._generate_expression(stmt.expression)
         
@@ -330,7 +267,6 @@ class CodeGenerator:
             )
             var_ptr.initializer = ir.Constant(ir.IntType(32), 0)
             self.globals[stmt.variable] = var_ptr
-            self.variable_types[stmt.variable] = ('INTEGER', None)
         
         # Store the value
         self.builder.store(value, var_ptr)
@@ -363,7 +299,7 @@ class CodeGenerator:
                 global_str = ir.GlobalVariable(
                     self.module, 
                     const_str.type, 
-                    f"str.{hash(str_val) & 0xFFFFFFFF}"
+                    f"str.{hash(str_val)}"
                 )
                 global_str.linkage = 'internal'
                 global_str.global_constant = True
@@ -372,25 +308,9 @@ class CodeGenerator:
                 # Get pointer to string
                 str_ptr = self.builder.bitcast(global_str, ir.PointerType(ir.IntType(8)))
                 self.builder.call(self.display_str, [str_ptr])
-        elif isinstance(expr, Variable):
-            # Check variable type from our tracking
-            if expr.name in self.variable_types:
-                var_type, var_size = self.variable_types[expr.name]
-                if var_type == 'CHAR' and var_size:
-                    # CHAR array - display as string
-                    var_ptr = self.locals.get(expr.name) or self.globals.get(expr.name)
-                    str_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
-                    self.builder.call(self.display_str, [str_ptr])
-                elif var_type == 'FLOAT':
-                    self.builder.call(self.display_float, [value])
-                else:
-                    # INTEGER, SMALLINT, etc.
-                    self.builder.call(self.display_int, [value])
-            else:
-                # Unknown variable type, assume integer
-                self.builder.call(self.display_int, [value])
         else:
-            # For other expressions, assume integer
+            # For variables, we need to determine type at runtime
+            # For prototyping, assume integer
             self.builder.call(self.display_int, [value])
     
     def _generate_if_statement(self, stmt: IfStatement) -> None:
@@ -543,7 +463,7 @@ class CodeGenerator:
                 return self.builder.sdiv(left, right)
         elif expr.operator in ['<', '>', '<=', '>=', '==', '<>']:
             op_map = {
-                '<': '<', '>': '>', '<=': '<=', '>=': '>=',
+                '<': ' < ', '>': ' > ', '<=': '<=', '>=': '>=',
                 '==': '==', '<>': '!='
             }
             return self.builder.icmp_signed(op_map[expr.operator], left, right)
@@ -597,18 +517,6 @@ class CodeGenerator:
     def _generate_variable_access(self, expr: Variable) -> ir.Value:
         """Generate code for variable access."""
         
-        # Check if this is a CHAR array - don't load, return pointer
-        if expr.name in self.variable_types:
-            var_type, var_size = self.variable_types[expr.name]
-            if var_type == 'CHAR' and var_size:
-                # CHAR array - return pointer to first element
-                if expr.name in self.locals:
-                    var_ptr = self.locals[expr.name]
-                    return self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
-                elif expr.name in self.globals:
-                    var_ptr = self.globals[expr.name]
-                    return self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
-        
         if expr.name in self.locals:
             var_ptr = self.locals[expr.name]
             return self.builder.load(var_ptr)
@@ -637,31 +545,17 @@ class CodeGenerator:
         ptr = self.builder.alloca(llvm_type, name=var_decl.name)
         self.locals[var_decl.name] = ptr
         
-        # Store type information for later use
-        self.variable_types[var_decl.name] = (var_decl.type_name, var_decl.size)
-        
         # Initialize with default value
         if var_decl.type_name in ['INTEGER', 'SMALLINT']:
             init_val = ir.Constant(llvm_type, 0)
-            self.builder.store(init_val, ptr)
         elif var_decl.type_name == 'FLOAT':
             init_val = ir.Constant(llvm_type, 0.0)
-            self.builder.store(init_val, ptr)
         elif var_decl.type_name == 'CHAR':
-            if var_decl.size:
-                # For CHAR array, initialize with null bytes
-                # Size may come as string from parser, convert to int
-                size = int(var_decl.size) if isinstance(var_decl.size, str) else var_decl.size
-                init_val = ir.Constant(llvm_type, bytearray(b'\x00' * size))
-                self.builder.store(init_val, ptr)
-            else:
-                # Single char
-                init_val = ir.Constant(llvm_type, 0)
-                self.builder.store(init_val, ptr)
+            init_val = ir.Constant(llvm_type, 0)
         else:
             init_val = ir.Constant(llvm_type, 0)
-            self.builder.store(init_val, ptr)
         
+        self.builder.store(init_val, ptr)
         return ptr
     
     def _get_llvm_type(self, type_name: str, size: Optional[int] = None) -> ir.Type:
@@ -670,9 +564,7 @@ class CodeGenerator:
         if type_name in self.type_map:
             base_type = self.type_map[type_name]
             if type_name == 'CHAR' and size:
-                # Size may come as string from parser, convert to int
-                int_size = int(size) if isinstance(size, str) else size
-                return ir.ArrayType(base_type, int_size)
+                return ir.ArrayType(base_type, size)
             return base_type
         
         # Default to i32 for unknown types
