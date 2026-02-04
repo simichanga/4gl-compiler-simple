@@ -442,15 +442,13 @@ class CodeGenerator:
         # Evaluate the expression
         value = self._generate_expression(stmt.expression)
         
-        # Get or create the variable
-        if stmt.variable in self.locals:
-            var_ptr = self.locals[stmt.variable]
-        else:
-            # Create a global variable
-            # For now, assume it's integer - in real implementation, infer type from expression
+        # Get or create the variable (use symbol-table helper)
+        var_ptr, var_info = self._find_variable(stmt.variable)
+        if var_ptr is None:
+            # Create a global variable (fallback)
             var_ptr = ir.GlobalVariable(
-                self.module, 
-                ir.IntType(32), 
+                self.module,
+                ir.IntType(32),
                 stmt.variable
             )
             var_ptr.initializer = ir.Constant(ir.IntType(32), 0)
@@ -478,9 +476,9 @@ class CodeGenerator:
                 self._store_value(elem_ptr, trunc_val)
                 return
 
-        # Fallback: if variable_types says it's CHAR, handle similarly
-        if stmt.variable in self.variable_types:
-            var_type, var_size = self.variable_types[stmt.variable]
+        # Fallback: if the declared type says it's CHAR, handle similarly
+        if var_info is not None:
+            var_type, var_size = var_info
             if var_type == 'CHAR' and var_size:
                 if isinstance(value.type, ir.PointerType):
                     dest_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
@@ -595,11 +593,10 @@ class CodeGenerator:
     def _generate_for_statement(self, stmt: ForStatement) -> None:
         """Generate code for FOR statement."""
         
-        # Allocate loop variable if not exists
-        if stmt.variable not in self.locals:
+        # Allocate loop variable if not exists (use symbol-table helper)
+        var_ptr, _ = self._find_variable(stmt.variable)
+        if var_ptr is None:
             var_ptr = self._allocate_variable(VariableDecl(stmt.variable, "INTEGER"))
-        else:
-            var_ptr = self.locals[stmt.variable]
         
         # Evaluate start and end values
         start_val = self._generate_expression(stmt.start)
@@ -646,34 +643,23 @@ class CodeGenerator:
             # If returning a CHAR local/array, always copy to heap and return i8*
             if isinstance(stmt.expression, Variable):
                 name = stmt.expression.name
-                if name in self.variable_types:
-                    var_type, var_size = self.variable_types[name]
+                ptr, info = self._find_variable(name)
+                if info is not None:
+                    var_type, var_size = info
                     if var_type == 'CHAR' and var_size:
                         # get source pointer
                         src_ptr = None
-                        if name in self.locals:
-                            var_ptr = self.locals[name]
-                            # If local is an array alloca ([N x i8]*), bitcast to i8*
+                        if ptr is not None:
                             try:
-                                pointee = getattr(var_ptr.type, 'pointee', None)
+                                pointee = getattr(ptr.type, 'pointee', None)
                             except Exception:
                                 pointee = None
 
                             if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'ArrayType':
-                                src_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+                                src_ptr = self.builder.bitcast(ptr, ir.PointerType(ir.IntType(8)))
                             else:
-                                # If local is an alloca of i8* (i8**), load it to get i8*
-                                src_ptr = self.builder.load(var_ptr)
-                        elif name in self.globals:
-                            var_ptr = self.globals[name]
-                            try:
-                                pointee = getattr(var_ptr.type, 'pointee', None)
-                            except Exception:
-                                pointee = None
-                            if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'ArrayType':
-                                src_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
-                            else:
-                                src_ptr = self.builder.load(var_ptr)
+                                # For pointer-to-pointer or globals, load to get i8*
+                                src_ptr = self.builder.load(ptr)
 
                         if src_ptr is not None:
                             size_int = int(var_size) if isinstance(var_size, str) else var_size
@@ -692,8 +678,9 @@ class CodeGenerator:
             # the heap pointer (safe across returns).
             if isinstance(stmt.expression, Variable):
                 name = stmt.expression.name
-                if name in self.variable_types:
-                    var_type, var_size = self.variable_types[name]
+                ptr, info = self._find_variable(name)
+                if info is not None:
+                    var_type, var_size = info
                     if var_type == 'CHAR' and var_size:
                         # If ret_value is an aggregate array, do heap copy
                         try:
@@ -702,14 +689,10 @@ class CodeGenerator:
                             is_agg = False
 
                         if is_agg:
-                            # get source pointer from local or global
+                            # get source pointer from declaration
                             src_ptr = None
-                            if name in self.locals:
-                                var_ptr = self.locals[name]
-                                src_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
-                            elif name in self.globals:
-                                var_ptr = self.globals[name]
-                                src_ptr = self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+                            if ptr is not None:
+                                src_ptr = self.builder.bitcast(ptr, ir.PointerType(ir.IntType(8)))
 
                             if src_ptr is not None:
                                 size_int = int(var_size) if isinstance(var_size, str) else var_size
@@ -850,49 +833,33 @@ class CodeGenerator:
     
     def _generate_variable_access(self, expr: Variable) -> ir.Value:
         """Generate code for variable access."""
-        # Handle CHAR arrays and pointer parameters specially
-        if expr.name in self.variable_types:
-            var_type, var_size = self.variable_types[expr.name]
+        # Use symbol-table helper to resolve declaration and pointer
+        var_ptr, var_info = self._find_variable(expr.name)
+
+        if var_info is not None:
+            var_type, var_size = var_info
             if var_type == 'CHAR' and var_size:
-                # Local variable
-                if expr.name in self.locals:
-                    var_ptr = self.locals[expr.name]
-                    # If this alloca points to an ArrayType (e.g., [N x i8]*),
-                    # return a bitcast to i8* (pointer to first element).
+                if var_ptr is not None:
                     try:
                         pointee = getattr(var_ptr.type, 'pointee', None)
                     except Exception:
                         pointee = None
 
+                    # If this alloca points to an ArrayType (e.g., [N x i8]*),
+                    # return a bitcast to i8* (pointer to first element).
                     if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'ArrayType':
                         return self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
                     # If this is a pointer-to-pointer (i8**), load to get i8*
                     if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'PointerType':
                         loaded = self.builder.load(var_ptr)
                         return loaded
-                # Global variable
-                if expr.name in self.globals:
-                    var_ptr = self.globals[expr.name]
-                    try:
-                        pointee = getattr(var_ptr.type, 'pointee', None)
-                    except Exception:
-                        pointee = None
-                    if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'ArrayType':
-                        return self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
-                    if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'PointerType':
-                        loaded = self.builder.load(var_ptr)
-                        return loaded
 
         # Fallback: normal load for non-CHAR or unknown variables
-        if expr.name in self.locals:
-            var_ptr = self.locals[expr.name]
+        if var_ptr is not None:
             return self.builder.load(var_ptr)
-        elif expr.name in self.globals:
-            var_ptr = self.globals[expr.name]
-            return self.builder.load(var_ptr)
-        else:
-            # Undefined variable - return 0 for prototyping
-            return ir.Constant(ir.IntType(32), 0)
+
+        # Undefined variable - return 0 for prototyping
+        return ir.Constant(ir.IntType(32), 0)
     
     def _generate_function_call(self, func_name: str, arguments: List) -> ir.Value:
         """Generate code for function call."""
@@ -955,6 +922,21 @@ class CodeGenerator:
         
         # Default to i32 for unknown types
         return ir.IntType(32)
+
+    # ===== Symbol table helpers =====
+    def _find_variable(self, name: str):
+        """Return (ptr, (type_name, size)) for a variable name, or (None, None)."""
+        vt = None
+        if hasattr(self, 'variable_types') and name in self.variable_types:
+            vt = self.variable_types[name]
+
+        ptr = None
+        if name in getattr(self, 'locals', {}):
+            ptr = self.locals[name]
+        elif name in getattr(self, 'globals', {}):
+            ptr = self.globals[name]
+
+        return ptr, vt
     
     def _implement_runtime_functions(self) -> None:
         """Implement runtime functions for standalone testing."""
