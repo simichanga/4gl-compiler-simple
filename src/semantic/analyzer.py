@@ -238,7 +238,10 @@ class SemanticAnalyzer:
     def _declare_variable(self, var_decl, is_global: bool = False) -> None:
         """Declare a variable from its AST node."""
         name = var_decl.name
-        var_type = self._resolve_type(var_decl.type, getattr(var_decl, 'size', None))
+        # AST uses type_name, not type
+        type_name = getattr(var_decl, 'type_name', None) or getattr(var_decl, 'type', 'INTEGER')
+        size = getattr(var_decl, 'size', None)
+        var_type = self._resolve_type(type_name, size)
         
         array_bounds = None
         is_array = False
@@ -341,6 +344,13 @@ class SemanticAnalyzer:
         """Resolve a type name to a Type object."""
         upper_name = type_name.upper()
         
+        # Handle size as string (from AST) or int
+        if size is not None and not isinstance(size, int):
+            try:
+                size = int(size)
+            except (ValueError, TypeError):
+                size = None
+        
         if upper_name == "CHAR":
             return self._types.char(size or 1)
         elif upper_name in ("INT", "INTEGER"):
@@ -383,12 +393,12 @@ class SemanticAnalyzer:
         
         self._current_function = func_sym
         with self._symbols.scope(ScopeKind.FUNCTION, "MAIN"):
-            # Declare local variables
-            for var_decl in getattr(main_block, 'definitions', []) or []:
+            # Declare local variables (MainBlock uses 'locals' attribute)
+            for var_decl in getattr(main_block, 'locals', []) or []:
                 self._declare_variable(var_decl, is_global=False)
             
-            # Validate statements
-            for stmt in main_block.statements or []:
+            # Validate statements (MainBlock uses 'body' attribute)
+            for stmt in getattr(main_block, 'body', []) or []:
                 self._validate_statement(stmt)
         
         self._current_function = None
@@ -473,13 +483,17 @@ class SemanticAnalyzer:
         """Validate an IF statement."""
         self._infer_type(stmt.condition)
         
+        # Use then_body/else_body (actual AST attribute names)
+        then_stmts = getattr(stmt, 'then_body', None) or getattr(stmt, 'then_block', None) or []
+        else_stmts = getattr(stmt, 'else_body', None) or getattr(stmt, 'else_block', None)
+        
         with self._symbols.scope(ScopeKind.BLOCK):
-            for s in stmt.then_block or []:
+            for s in then_stmts:
                 self._validate_statement(s)
         
-        if stmt.else_block:
+        if else_stmts:
             with self._symbols.scope(ScopeKind.BLOCK):
-                for s in stmt.else_block:
+                for s in else_stmts:
                     self._validate_statement(s)
     
     def _validate_while(self, stmt) -> None:
@@ -505,8 +519,10 @@ class SemanticAnalyzer:
         self._infer_type(stmt.start)
         self._infer_type(stmt.end)
         
-        if stmt.step:
-            self._infer_type(stmt.step)
+        # step is optional in FOR loops
+        step = getattr(stmt, 'step', None)
+        if step:
+            self._infer_type(step)
         
         with self._symbols.scope(ScopeKind.BLOCK):
             for s in stmt.body or []:
