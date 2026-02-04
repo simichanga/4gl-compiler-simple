@@ -43,7 +43,7 @@ jobs:
         run: docker build -t 4gl-compiler:ci .
 
       - name: Run pytest inside container
-        run: docker run --rm 4gl-compiler:ci pytest -q
+        run: docker run --rm --entrypoint pytest 4gl-compiler:ci -q
 
       - name: Run mypy inside container (non-fatal)
-        run: docker run --rm 4gl-compiler:ci python -m mypy src || true
+        run: docker run --rm --entrypoint python 4gl-compiler:ci -m mypy src || true
