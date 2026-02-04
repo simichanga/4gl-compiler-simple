@@ -31,6 +31,10 @@ from parser.ast_nodes import (
     BinaryOp, UnaryOp, Literal, Variable, FunctionCall
 )
 
+from src.logging_config import get_logger
+
+logger = get_logger(__name__)
+
 
 class SymbolTable:
     """Scoped symbol table for locals and globals.
@@ -501,6 +505,10 @@ class CodeGenerator:
             msg = f"Implicit global created for assignment to: {stmt.variable}"
             if msg not in self.diagnostics:
                 self.diagnostics.append(msg)
+                try:
+                    logger.warning(msg, extra={"event": "implicit_global_created", "variable": stmt.variable})
+                except Exception:
+                    pass
             var_ptr = ir.GlobalVariable(
                 self.module,
                 ir.IntType(32),
@@ -991,6 +999,10 @@ class CodeGenerator:
             msg = f"Undefined variable used: {name}"
             if msg not in self.diagnostics:
                 self.diagnostics.append(msg)
+                try:
+                    logger.warning(msg, extra={"event": "undefined_variable", "variable": name})
+                except Exception:
+                    pass
 
         return ptr, vt
 
