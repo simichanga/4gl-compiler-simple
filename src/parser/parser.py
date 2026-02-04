@@ -182,16 +182,49 @@ class Parser:
 
     def parse_parameter(self) -> VariableDecl:
         """Parse a function parameter."""
-        name_token = self.expect(TokenType.IDENTIFIER)
-        type_name, size = self.parse_type()
-
-        return VariableDecl(
-            name=name_token.value,
-            type_name=type_name,
-            size=size,
-            line=name_token.line,
-            column=name_token.column,
+        # Support three forms:
+        # 1) identifier (type declared later with DEFINE inside function)
+        # 2) identifier type
+        # 3) type identifier
+        type_tokens = (
+            TokenType.INTEGER_KW,
+            TokenType.SMALLINT,
+            TokenType.FLOAT_KW,
+            TokenType.DATE,
+            TokenType.CHAR_KW,
         )
+
+        # Case: type first (e.g., CHAR a or CHAR(2) a)
+        if self.match(*type_tokens):
+            type_name, size = self.parse_type()
+            name_token = self.expect(TokenType.IDENTIFIER)
+            return VariableDecl(
+                name=name_token.value,
+                type_name=type_name,
+                size=size,
+                line=name_token.line,
+                column=name_token.column,
+            )
+
+        # Case: identifier first (maybe followed by type, or not)
+        if self.match(TokenType.IDENTIFIER):
+            name_token = self.expect(TokenType.IDENTIFIER)
+
+            # If a type follows, consume it; otherwise leave type empty
+            if self.match(*type_tokens):
+                type_name, size = self.parse_type()
+            else:
+                type_name, size = "", None
+
+            return VariableDecl(
+                name=name_token.value,
+                type_name=type_name,
+                size=size,
+                line=name_token.line,
+                column=name_token.column,
+            )
+
+        raise self.error("Expected parameter name or type")
 
     def parse_variable_decl(self) -> VariableDecl:
         """Parse DEFINE variable_name type[(size)]."""
