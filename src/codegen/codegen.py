@@ -90,6 +90,34 @@ class CodeGenerator:
         
         # Add a flag to control runtime implementation inclusion
         self.include_runtime_impl = False
+
+    # ===== Helper methods to prevent duplicate terminators =====
+    def _safe_ret(self, value: Optional[ir.Value] = None) -> None:
+        """Emit a `ret` only if the current block is not already terminated."""
+        if not self.builder:
+            return
+        if self.builder.block.is_terminated:
+            return
+        if value is None:
+            self.builder.ret_void()
+        else:
+            self.builder.ret(value)
+
+    def _safe_branch(self, target: ir.Block) -> None:
+        """Emit a `branch` only if current block is not terminated."""
+        if not self.builder:
+            return
+        if self.builder.block.is_terminated:
+            return
+        self.builder.branch(target)
+
+    def _safe_cbranch(self, cond: ir.Value, t: ir.Block, f: ir.Block) -> None:
+        """Emit a conditional branch only if current block not terminated."""
+        if not self.builder:
+            return
+        if self.builder.block.is_terminated:
+            return
+        self.builder.cbranch(cond, t, f)
     
     def _declare_runtime_functions(self) -> None:
         """Declare essential runtime functions (printf, malloc, etc.)."""
@@ -153,6 +181,72 @@ class CodeGenerator:
         # newline() -> void
         newline_type = ir.FunctionType(ir.VoidType(), [])
         self.newline = ir.Function(self.module, newline_type, 'newline')
+
+    def _store_value(self, ptr: ir.Value, value: ir.Value) -> None:
+        """Store `value` into memory pointed by `ptr` with type-safety checks.
+
+        Performs necessary casts (zext/trunc/bitcast) when safe, or raises
+        TypeError when the store would be unsafe.
+        """
+        # ptr must be a pointer
+        if not isinstance(ptr.type, ir.PointerType):
+            raise TypeError(f"cannot store to non-pointer target: {ptr.type}")
+
+        dest_pointee = ptr.type.pointee
+
+        # Direct match
+        if dest_pointee == getattr(value, 'type', None):
+            self.builder.store(value, ptr)
+            return
+
+        # Integer width mismatch: allow zext or trunc
+        if isinstance(dest_pointee, ir.IntType) and isinstance(getattr(value, 'type', None), ir.IntType):
+            dest_w = dest_pointee.width
+            src_w = value.type.width
+            if src_w < dest_w:
+                casted = self.builder.zext(value, dest_pointee)
+                self.builder.store(casted, ptr)
+                return
+            elif src_w > dest_w:
+                casted = self.builder.trunc(value, dest_pointee)
+                self.builder.store(casted, ptr)
+                return
+
+        # Pointer to i8 storage (i8*), bitcast value if it's a pointer to other type
+        if isinstance(dest_pointee, ir.PointerType) and isinstance(value.type, ir.PointerType):
+            # allow storing i8* into i8** etc., ensure pointee matches
+            if dest_pointee == value.type:
+                self.builder.store(value, ptr)
+                return
+            # Try bitcast value to the destination pointee type
+            try:
+                casted = self.builder.bitcast(value, dest_pointee)
+                self.builder.store(casted, ptr)
+                return
+            except Exception:
+                pass
+
+        # If destination is an array type (e.g., [N x i8]) we should not store aggregate directly
+        if getattr(dest_pointee, '__class__', None).__name__ == 'ArrayType':
+            raise TypeError(f"direct store to array type not supported: {ptr.type}")
+
+        # Last resort: if value is a constant integer and dest is integer, coerce
+        if isinstance(dest_pointee, ir.IntType) and isinstance(value, ir.Constant) and isinstance(value.type, ir.IntType):
+            src_w = value.type.width
+            dest_w = dest_pointee.width
+            val = value.constant
+            # Truncate or mask to dest width
+            if src_w > dest_w:
+                mask = (1 << dest_w) - 1
+                new_val = val & mask
+                self.builder.store(ir.Constant(dest_pointee, new_val), ptr)
+                return
+            else:
+                self.builder.store(ir.Constant(dest_pointee, val), ptr)
+                return
+
+        # Not safe to store
+        raise TypeError(f"cannot store value of type {getattr(value,'type',None)} into {ptr.type}")
     
     def generate_code(self, program: Program) -> ir.Module:
         """Generate LLVM IR for the entire program."""
@@ -193,7 +287,7 @@ class CodeGenerator:
             self._generate_statement(statement)
         
         # Return 0 (success)
-        self.builder.ret(ir.Constant(ir.IntType(32), 0))
+        self._safe_ret(ir.Constant(ir.IntType(32), 0))
     
     def _generate_function_def(self, func_def: FunctionDef) -> None:
         """Generate LLVM function from function definition."""
@@ -216,22 +310,32 @@ class CodeGenerator:
                 llvm_type = self._get_llvm_type(param.type_name, param.size)
             param_types.append(llvm_type)
 
-        # Determine return type: if any RETURN has an expression, try to infer
-        # CHAR returns (as i8*) or default to i32. Otherwise void.
-        has_return_expr = any(
-            isinstance(stmt, ReturnStatement) and stmt.expression is not None
-            for stmt in func_def.body
-        )
+        # Determine return type by searching for a RETURN expression anywhere
+        # in the function body (recursively). If found, infer the type.
+        def _find_return_expr(stmts):
+            for s in stmts:
+                if isinstance(s, ReturnStatement) and s.expression is not None:
+                    return s.expression
+                # Recurse into compound statements
+                if isinstance(s, IfStatement):
+                    r = _find_return_expr(s.then_body)
+                    if r:
+                        return r
+                    if s.else_body:
+                        r = _find_return_expr(s.else_body)
+                        if r:
+                            return r
+                if isinstance(s, WhileStatement) or isinstance(s, ForStatement):
+                    r = _find_return_expr(s.body)
+                    if r:
+                        return r
+            return None
+
+        ret_expr = _find_return_expr(func_def.body)
 
         # Infer function return type from RETURN expressions when possible
         return_type = ir.VoidType()
-        if has_return_expr:
-            # Find first RETURN expression
-            ret_expr = None
-            for stmt in func_def.body:
-                if isinstance(stmt, ReturnStatement) and stmt.expression is not None:
-                    ret_expr = stmt.expression
-                    break
+        if ret_expr is not None:
 
             inferred = None
             if ret_expr is not None:
@@ -280,10 +384,10 @@ class CodeGenerator:
                 param_ptr = self.builder.alloca(ptr_type, name=param.name)
                 self.locals[param.name] = param_ptr
                 self.variable_types[param.name] = (param.type_name, param.size)
-                self.builder.store(arg, param_ptr)
+                self._store_value(param_ptr, arg)
             else:
                 param_var = self._allocate_variable(param)
-                self.builder.store(arg, param_var)
+                self._store_value(param_var, arg)
                 self.locals[param.name] = param_var
 
         # Allocate remaining local variables
@@ -300,14 +404,14 @@ class CodeGenerator:
         # Add return if not present
         if not self.builder.block.is_terminated:
             if isinstance(return_type, ir.VoidType):
-                self.builder.ret_void()
+                self._safe_ret(None)
             else:
                 # Return zero or null for non-void returns
                 if isinstance(return_type, ir.PointerType):
                     null_ptr = ir.Constant(return_type, None)
-                    self.builder.ret(null_ptr)
+                    self._safe_ret(null_ptr)
                 else:
-                    self.builder.ret(ir.Constant(return_type, 0))
+                    self._safe_ret(ir.Constant(return_type, 0))
 
         # Clear current function return type
         self.current_function_return_type = None
@@ -371,7 +475,7 @@ class CodeGenerator:
             if hasattr(value.type, 'width'):
                 trunc_val = self.builder.trunc(value, ir.IntType(8))
                 elem_ptr = self.builder.gep(var_ptr, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), 0)])
-                self.builder.store(trunc_val, elem_ptr)
+                self._store_value(elem_ptr, trunc_val)
                 return
 
         # Fallback: if variable_types says it's CHAR, handle similarly
@@ -385,11 +489,11 @@ class CodeGenerator:
                 if hasattr(value.type, 'width'):
                     trunc_val = self.builder.trunc(value, ir.IntType(8))
                     elem_ptr = self.builder.gep(var_ptr, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), 0)])
-                    self.builder.store(trunc_val, elem_ptr)
+                    self._store_value(elem_ptr, trunc_val)
                     return
 
-        # Default store
-        self.builder.store(value, var_ptr)
+        # Default store using type-safe helper
+        self._store_value(var_ptr, value)
     
     def _generate_display_statement(self, stmt: DisplayStatement) -> None:
         """Generate code for DISPLAY statement."""
@@ -445,20 +549,20 @@ class CodeGenerator:
         merge_block = self.builder.append_basic_block("ifmerge")
         
         # Branch based on condition
-        self.builder.cbranch(cond_value, then_block, else_block)
+        self._safe_cbranch(cond_value, then_block, else_block)
         
         # Generate then block
         self.builder.position_at_end(then_block)
         for then_stmt in stmt.then_body:
             self._generate_statement(then_stmt)
-        self.builder.branch(merge_block)
+        self._safe_branch(merge_block)
         
         # Generate else block
         self.builder.position_at_end(else_block)
         if stmt.else_body:
             for else_stmt in stmt.else_body:
                 self._generate_statement(else_stmt)
-        self.builder.branch(merge_block)
+        self._safe_branch(merge_block)
         
         # Continue from merge block
         self.builder.position_at_end(merge_block)
@@ -472,18 +576,18 @@ class CodeGenerator:
         exit_block = self.builder.append_basic_block("while_exit")
         
         # Branch to condition block
-        self.builder.branch(cond_block)
+        self._safe_branch(cond_block)
         
         # Condition block
         self.builder.position_at_end(cond_block)
         cond_value = self._generate_expression(stmt.condition)
-        self.builder.cbranch(cond_value, body_block, exit_block)
+        self._safe_cbranch(cond_value, body_block, exit_block)
         
         # Body block
         self.builder.position_at_end(body_block)
         for body_stmt in stmt.body:
             self._generate_statement(body_stmt)
-        self.builder.branch(cond_block)  # Loop back to condition
+        self._safe_branch(cond_block)  # Loop back to condition
         
         # Exit block
         self.builder.position_at_end(exit_block)
@@ -501,8 +605,8 @@ class CodeGenerator:
         start_val = self._generate_expression(stmt.start)
         end_val = self._generate_expression(stmt.end)
         
-        # Store start value
-        self.builder.store(start_val, var_ptr)
+        # Store start value (type-safe)
+        self._store_value(var_ptr, start_val)
         
         # Create basic blocks
         cond_block = self.builder.append_basic_block("for_cond")
@@ -511,26 +615,26 @@ class CodeGenerator:
         exit_block = self.builder.append_basic_block("for_exit")
         
         # Branch to condition block
-        self.builder.branch(cond_block)
+        self._safe_branch(cond_block)
         
         # Condition block
         self.builder.position_at_end(cond_block)
         current_val = self.builder.load(var_ptr)
         cond_value = self.builder.icmp_signed('<=', current_val, end_val)
-        self.builder.cbranch(cond_value, body_block, exit_block)
+        self._safe_cbranch(cond_value, body_block, exit_block)
         
         # Body block
         self.builder.position_at_end(body_block)
         for body_stmt in stmt.body:
             self._generate_statement(body_stmt)
-        self.builder.branch(inc_block)
+        self._safe_branch(inc_block)
         
         # Increment block
         self.builder.position_at_end(inc_block)
         current_val = self.builder.load(var_ptr)
         next_val = self.builder.add(current_val, ir.Constant(ir.IntType(32), 1))
-        self.builder.store(next_val, var_ptr)
-        self.builder.branch(cond_block)
+        self._store_value(var_ptr, next_val)
+        self._safe_branch(cond_block)
         
         # Exit block
         self.builder.position_at_end(exit_block)
@@ -577,7 +681,7 @@ class CodeGenerator:
                             heap_ptr = self.builder.call(self.malloc, [total])
                             heap_i8 = self.builder.bitcast(heap_ptr, ir.PointerType(ir.IntType(8)))
                             self.builder.call(self.strcpy, [heap_i8, src_ptr])
-                            self.builder.ret(heap_i8)
+                            self._safe_ret(heap_i8)
                             return
 
             # Fallback: normal return
@@ -613,12 +717,19 @@ class CodeGenerator:
                                 heap_ptr = self.builder.call(self.malloc, [total])
                                 heap_i8 = self.builder.bitcast(heap_ptr, ir.PointerType(ir.IntType(8)))
                                 self.builder.call(self.strcpy, [heap_i8, src_ptr])
-                                self.builder.ret(heap_i8)
+                                self._safe_ret(heap_i8)
                                 return
 
-            self.builder.ret(ret_value)
+            # If the current function was declared as void, do not emit
+            # a non-void `ret` — emit `ret void` instead to keep the
+            # function signature consistent and avoid invalid IR.
+            if hasattr(self, 'current_function_return_type') and isinstance(self.current_function_return_type, ir.VoidType):
+                self._safe_ret(None)
+                return
+
+            self._safe_ret(ret_value)
         else:
-            self.builder.ret_void()
+            self._safe_ret(None)
     
     def _generate_call_statement(self, stmt: CallStatement) -> None:
         """Generate code for CALL statement."""
@@ -820,7 +931,12 @@ class CodeGenerator:
         else:
             init_val = ir.Constant(llvm_type, 0)
 
-        self.builder.store(init_val, ptr)
+        # Use type-safe store helper
+        try:
+            self._store_value(ptr, init_val)
+        except Exception:
+            # As a last resort, perform the direct store (preserve previous behavior)
+            self.builder.store(init_val, ptr)
         # Record variable type/size for codegen helpers
         if not hasattr(self, 'variable_types'):
             self.variable_types = {}
