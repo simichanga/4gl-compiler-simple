@@ -102,11 +102,16 @@ class Parser:
 
         # Parse definitions (functions and global variables)
         while not self.match(TokenType.MAIN, TokenType.EOF):
+            # Skip interstitial newlines between top-level definitions
+            while self.match(TokenType.NEWLINE):
+                self.advance()
             if self.match(TokenType.FUNCTION):
                 definitions.append(self.parse_function_def())
             elif self.match(TokenType.DEFINE):
-                # Global variable - treat as function-level for now
-                definitions.append(self.parse_variable_decl())
+                # Global variable(s) - treat as function-level for now
+                decls = self.parse_variable_decl()
+                # parse_variable_decl now returns a list of VariableDecl
+                definitions.extend(decls)
             else:
                 raise self.error(f"Unexpected token {self.current_token.type.name}")
 
@@ -123,11 +128,16 @@ class Parser:
         # Parse local variable declarations
         locals_list: List[VariableDecl] = []
         while self.match(TokenType.DEFINE):
-            locals_list.append(self.parse_variable_decl())
+            decls = self.parse_variable_decl()
+            locals_list.extend(decls)
 
         # Parse statements
         body_list: List[Statement] = []
         while not self.match(TokenType.END, TokenType.EOF):
+            # Skip blank lines between statements
+            if self.match(TokenType.NEWLINE):
+                self.advance()
+                continue
             body_list.append(self.parse_statement())
 
         self.expect(TokenType.END)
@@ -157,14 +167,29 @@ class Parser:
                     params.append(self.parse_parameter())
             self.expect(TokenType.RPAREN)
 
-        # Parse local variables
+        # Parse local variables. If a DEFINE matches a parameter name,
+        # update the parameter's type/size instead of adding a separate local.
         locals_list: List[VariableDecl] = []
         while self.match(TokenType.DEFINE):
-            locals_list.append(self.parse_variable_decl())
+            decls = self.parse_variable_decl()
+            for var_decl in decls:
+                updated = False
+                for p in params:
+                    if p.name == var_decl.name:
+                        p.type_name = var_decl.type_name
+                        p.size = var_decl.size
+                        updated = True
+                        break
+                if not updated:
+                    locals_list.append(var_decl)
 
         # Parse function body
         body_list: List[Statement] = []
         while not self.match(TokenType.END, TokenType.EOF):
+            # Skip blank lines between statements inside functions
+            if self.match(TokenType.NEWLINE):
+                self.advance()
+                continue
             body_list.append(self.parse_statement())
 
         self.expect(TokenType.END)
@@ -226,20 +251,37 @@ class Parser:
 
         raise self.error("Expected parameter name or type")
 
-    def parse_variable_decl(self) -> VariableDecl:
-        """Parse DEFINE variable_name type[(size)]."""
+    def parse_variable_decl(self) -> List[VariableDecl]:
+        """Parse DEFINE variable_name type[(size)][, var2 type2, ...].
+
+        Returns a list of VariableDecl for each name/type pair on the DEFINE line.
+        """
         start_token = self.expect(TokenType.DEFINE)
-        name_token = self.expect(TokenType.IDENTIFIER)
+        decls: List[VariableDecl] = []
 
-        type_name, size = self.parse_type()
+        while True:
+            name_token = self.expect(TokenType.IDENTIFIER)
 
-        return VariableDecl(
-            name=name_token.value,
-            type_name=type_name,
-            size=size,
-            line=start_token.line,
-            column=start_token.column,
-        )
+            type_name, size = self.parse_type()
+
+            decls.append(
+                VariableDecl(
+                    name=name_token.value,
+                    type_name=type_name,
+                    size=size,
+                    line=start_token.line,
+                    column=name_token.column,
+                )
+            )
+
+            # If there's a comma, consume it and continue parsing more declarations
+            if self.match(TokenType.COMMA):
+                self.advance()
+                continue
+
+            break
+
+        return decls
 
     def parse_type(self) -> tuple[str, Optional[int]]:
         """Parse a type specification, returns (type_name, size)."""
