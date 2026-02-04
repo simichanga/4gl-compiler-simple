@@ -32,6 +32,54 @@ from parser.ast_nodes import (
 )
 
 
+class SymbolTable:
+    """Scoped symbol table for locals and globals.
+
+    - `globals` holds module-level symbols
+    - `locals_stack` is a list of dicts for nested local scopes
+    - `var_types` maps name -> (type_name, size)
+    """
+    def __init__(self):
+        self.globals: Dict[str, ir.Value] = {}
+        self.locals_stack: List[Dict[str, ir.Value]] = []
+        self.var_types: Dict[str, tuple] = {}
+
+    @property
+    def locals(self) -> Dict[str, ir.Value]:
+        if not self.locals_stack:
+            return {}
+        return self.locals_stack[-1]
+
+    def push_scope(self) -> None:
+        self.locals_stack.append({})
+
+    def pop_scope(self) -> None:
+        if self.locals_stack:
+            self.locals_stack.pop()
+
+    def declare_local(self, name: str, ptr: ir.Value, type_name: str = None, size: Optional[int] = None) -> None:
+        if not self.locals_stack:
+            self.push_scope()
+        self.locals_stack[-1][name] = ptr
+        if type_name is not None:
+            self.var_types[name] = (type_name, size)
+
+    def declare_global(self, name: str, ptr: ir.Value, type_name: str = None, size: Optional[int] = None) -> None:
+        self.globals[name] = ptr
+        if type_name is not None:
+            self.var_types[name] = (type_name, size)
+
+    def find(self, name: str):
+        # Look in current local scopes (top-down)
+        for locals in reversed(self.locals_stack):
+            if name in locals:
+                return locals[name], self.var_types.get(name)
+        # Then look in globals
+        if name in self.globals:
+            return self.globals[name], self.var_types.get(name)
+        return None, self.var_types.get(name)
+
+
 class CodeGenerator:
     """LLVM-based code generator for 4GL AST."""
     
@@ -69,9 +117,8 @@ class CodeGenerator:
         
         self.builder: Optional[ir.IRBuilder] = None
         
-        # Symbol tables
-        self.globals: Dict[str, ir.GlobalVariable] = {}
-        self.locals: Dict[str, ir.Value] = {}
+        # Symbol table abstraction (scoped locals + globals)
+        self.symbols = SymbolTable()
         self.functions: Dict[str, ir.Function] = {}
         
         # Type mappings
@@ -90,6 +137,8 @@ class CodeGenerator:
         
         # Add a flag to control runtime implementation inclusion
         self.include_runtime_impl = False
+        # Diagnostics collected during code generation (non-fatal)
+        self.diagnostics: List[str] = []
 
     # ===== Helper methods to prevent duplicate terminators =====
     def _safe_ret(self, value: Optional[ir.Value] = None) -> None:
@@ -277,8 +326,8 @@ class CodeGenerator:
         entry_block = main_func.append_basic_block("entry")
         self.builder = ir.IRBuilder(entry_block)
         
-        # Allocate space for local variables
-        self.locals = {}
+        # Allocate space for local variables (scoped)
+        self.symbols.push_scope()
         for local_var in main_block.locals:
             self._allocate_variable(local_var)
         
@@ -288,6 +337,8 @@ class CodeGenerator:
         
         # Return 0 (success)
         self._safe_ret(ir.Constant(ir.IntType(32), 0))
+        # Pop main scope
+        self.symbols.pop_scope()
     
     def _generate_function_def(self, func_def: FunctionDef) -> None:
         """Generate LLVM function from function definition."""
@@ -374,9 +425,8 @@ class CodeGenerator:
         # Remember current function return type for nested generators
         self.current_function_return_type = return_type
 
-        # Store parameters as local variables
-        self.locals = {}
-        self.variable_types = {}
+        # Create a new local scope for this function
+        self.symbols.push_scope()
         for i, (param, arg) in enumerate(zip(func_def.params, function.args)):
             if param.type_name == 'CHAR' and param.size:
                 # allocate an i8* local and store the incoming pointer
@@ -392,7 +442,8 @@ class CodeGenerator:
         # Allocate remaining local variables
         for local_var in func_def.locals:
             # avoid re-allocating parameters handled above
-            if local_var.name in self.locals:
+            existing_ptr, _ = self.symbols.find(local_var.name)
+            if existing_ptr is not None:
                 continue
             self._allocate_variable(local_var)
 
@@ -414,6 +465,8 @@ class CodeGenerator:
 
         # Clear current function return type
         self.current_function_return_type = None
+        # Pop function scope
+        self.symbols.pop_scope()
     
     def _generate_statement(self, statement) -> None:
         """Generate code for a statement."""
@@ -444,7 +497,10 @@ class CodeGenerator:
         # Get or create the variable (use symbol-table helper)
         var_ptr, var_info = self._find_variable(stmt.variable)
         if var_ptr is None:
-            # Create a global variable (fallback)
+            # Create a global variable (fallback) and record diagnostic
+            msg = f"Implicit global created for assignment to: {stmt.variable}"
+            if msg not in self.diagnostics:
+                self.diagnostics.append(msg)
             var_ptr = ir.GlobalVariable(
                 self.module,
                 ir.IntType(32),
@@ -923,37 +979,34 @@ class CodeGenerator:
     # ===== Symbol table helpers =====
     def _find_variable(self, name: str):
         """Return (ptr, (type_name, size)) for a variable name, or (None, None)."""
-        vt = None
-        if hasattr(self, 'variable_types') and name in self.variable_types:
-            vt = self.variable_types[name]
+        # Prefer SymbolTable.lookup
+        try:
+            ptr, vt = self.symbols.find(name)
+        except Exception:
+            ptr = None
+            vt = None
 
-        ptr = None
-        if name in getattr(self, 'locals', {}):
-            ptr = self.locals[name]
-        elif name in getattr(self, 'globals', {}):
-            ptr = self.globals[name]
+        # Record diagnostic for undefined variable usage (non-fatal)
+        if ptr is None and vt is None:
+            msg = f"Undefined variable used: {name}"
+            if msg not in self.diagnostics:
+                self.diagnostics.append(msg)
 
         return ptr, vt
 
+    def get_diagnostics(self) -> List[str]:
+        """Return diagnostics collected during code generation."""
+        return list(self.diagnostics)
+
     def _declare_local(self, name: str, ptr: ir.Value, type_name: str = None, size: Optional[int] = None):
         """Register a local variable pointer and its declared type/size."""
-        if not hasattr(self, 'locals'):
-            self.locals = {}
-        if not hasattr(self, 'variable_types'):
-            self.variable_types = {}
-        self.locals[name] = ptr
-        if type_name is not None:
-            self.variable_types[name] = (type_name, size)
+        # Delegate to SymbolTable for scoped locals
+        self.symbols.declare_local(name, ptr, type_name, size)
 
     def _declare_global(self, name: str, ptr: ir.GlobalVariable, type_name: str = None, size: Optional[int] = None):
         """Register a global variable and its declared type/size."""
-        if not hasattr(self, 'globals'):
-            self.globals = {}
-        if not hasattr(self, 'variable_types'):
-            self.variable_types = {}
-        self.globals[name] = ptr
-        if type_name is not None:
-            self.variable_types[name] = (type_name, size)
+        # Delegate to SymbolTable for globals
+        self.symbols.declare_global(name, ptr, type_name, size)
     
     def _implement_runtime_functions(self) -> None:
         """Implement runtime functions for standalone testing."""
@@ -1112,3 +1165,9 @@ class CompilationEngine:
             with open(ir_file, 'w') as f:
                 f.write(ir_string)
             print(f"📄 LLVM IR saved as fallback: {ir_file}")
+
+    # Expose diagnostics retrieval for external use
+    def get_diagnostics(self) -> List[str]:
+        """Return diagnostics collected during compilation (if any)."""
+        # No diagnostics at this layer; kept for API symmetry
+        return []
