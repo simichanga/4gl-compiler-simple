@@ -115,10 +115,22 @@ class Compiler:
         # Lexical analysis
         lexer = Lexer(source_code)
         tokens = lexer.tokenize()
+        # Capture lexer diagnostics
+        try:
+            if not hasattr(self, 'last_diagnostics_structured') or self.last_diagnostics_structured is None:
+                self.last_diagnostics_structured = []
+            self.last_diagnostics_structured.extend(getattr(lexer, 'diagnostics', []))
+        except Exception:
+            pass
         
         # Syntax analysis  
         parser = Parser(tokens)
         ast = parser.parse()
+        # Capture parser diagnostics
+        try:
+            self.last_diagnostics_structured.extend(getattr(parser, 'diagnostics', []))
+        except Exception:
+            pass
         
         # Code generation
         codegen = CodeGenerator()
@@ -126,11 +138,16 @@ class Compiler:
         module = codegen.generate_code(ast)
         # Collect diagnostics from codegen (non-fatal warnings/errors)
         try:
-            self.last_diagnostics_structured = codegen.get_diagnostics()
-            # Maintain backwards-compatible simple messages list too
-            self.last_diagnostics = [d.get('message') if isinstance(d, dict) else str(d) for d in self.last_diagnostics_structured]
+            codegen_diags = codegen.get_diagnostics() or []
         except Exception:
-            self.last_diagnostics = []
+            codegen_diags = []
+
+        # Merge existing lexer/parser diagnostics (collected earlier) with codegen diagnostics
+        if not hasattr(self, 'last_diagnostics_structured') or self.last_diagnostics_structured is None:
+            self.last_diagnostics_structured = []
+        self.last_diagnostics_structured.extend(codegen_diags)
+        # Maintain backwards-compatible simple messages list too
+        self.last_diagnostics = [d.get('message') if isinstance(d, dict) else str(d) for d in self.last_diagnostics_structured]
         
         return str(module)
     
