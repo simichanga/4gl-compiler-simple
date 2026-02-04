@@ -4,6 +4,11 @@ LLVM-based Code Generator for Informix 4GL
 
 Uses LLVMlite to generate LLVM IR from AST.
 Provides both JIT compilation and static compilation to object files.
+
+Refactored to use:
+- src.backend.llvm.LLVMBackend for module/target setup
+- src.backend.llvm.LLVMTypeMapper for type conversions
+- src.backend.llvm.LLVMRuntimeDecls for runtime functions
 """
 
 import llvmlite.ir as ir
@@ -11,18 +16,8 @@ import llvmlite.binding as llvm
 from typing import Dict, List, Optional, Any, Union
 from dataclasses import dataclass
 
-# Initialize LLVM targets
-try:
-    # In newer versions of llvmlite, initialization is automatic
-    # But we still try to initialize for compatibility
-    if hasattr(llvm, 'initialize'):
-        llvm.initialize()
-    if hasattr(llvm, 'initialize_native_target'):
-        llvm.initialize_native_target()
-    if hasattr(llvm, 'initialize_native_asmprinter'):
-        llvm.initialize_native_asmprinter()
-except Exception:
-    pass  # If this fails, we'll fall back to generic settings
+# Import new backend modules
+from src.backend.llvm import LLVMBackend, LLVMTypeMapper, LLVMRuntimeDecls
 
 from parser.ast_nodes import (
     Program, MainBlock, FunctionDef, VariableDecl, 
@@ -86,59 +81,51 @@ class SymbolTable:
 
 
 class CodeGenerator:
-    """LLVM-based code generator for 4GL AST."""
+    """LLVM-based code generator for 4GL AST.
+    
+    Uses:
+    - LLVMBackend for module setup and target configuration
+    - LLVMTypeMapper for type conversions
+    - LLVMRuntimeDecls for runtime function declarations
+    """
     
     def __init__(self, module_name: str = "main"):
-        # Create module and builder - no initialization needed in newer llvmlite
-        self.module = ir.Module(module_name)
+        # Initialize the LLVM backend
+        self._backend = LLVMBackend(module_name)
+        self._backend.initialize()
         
-        # Set target triple and data layout
-        try:
-            target = llvm.Target.from_default_triple()
-            target_machine = target.create_target_machine()
-            self.module.triple = target_machine.triple
-            self.module.data_layout = str(target_machine.target_data)
-        except Exception:
-            # Fallback to platform-specific settings
-            import platform
-            system = platform.system().lower()
-            machine = platform.machine().lower()
-            
-            # Set appropriate target triple based on platform
-            if system == 'windows' and machine in ('amd64', 'x86_64'):
-                self.module.triple = "x86_64-pc-windows-msvc"
-            elif system == 'linux' and machine in ('amd64', 'x86_64'):
-                self.module.triple = "x86_64-unknown-linux-gnu"
-            elif system == 'darwin' and machine in ('amd64', 'x86_64'):
-                self.module.triple = "x86_64-apple-darwin"
-            elif system == 'darwin' and 'arm' in machine:
-                self.module.triple = "aarch64-apple-darwin"
-            else:
-                # Generic fallback
-                self.module.triple = "unknown-unknown-unknown"
-            
-            # Standard data layout for x86_64
-            self.module.data_layout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+        # Convenience references
+        self.module = self._backend.module
+        self._type_mapper = self._backend.types
+        self._runtime = self._backend.runtime
         
         self.builder: Optional[ir.IRBuilder] = None
         
         # Symbol table abstraction (scoped locals + globals)
+        # Note: This tracks IR values, separate from semantic SymbolTable
         self.symbols = SymbolTable()
         self.functions: Dict[str, ir.Function] = {}
         
-        # Type mappings
+        # Legacy type_map for backward compatibility with _get_llvm_type
         self.type_map: Dict[str, ir.Type] = {
-            'INTEGER': ir.IntType(32),
-            'SMALLINT': ir.IntType(16),
-            'FLOAT': ir.DoubleType(),
-            'CHAR': ir.IntType(8),
-            'STRING': ir.PointerType(ir.IntType(8)),
-            'DATE': ir.IntType(64),
-            'VOID': ir.VoidType()
+            'INTEGER': self._type_mapper.i32,
+            'SMALLINT': self._type_mapper.i16,
+            'FLOAT': self._type_mapper.double,
+            'CHAR': self._type_mapper.i8,
+            'STRING': self._type_mapper.i8_ptr,
+            'DATE': self._type_mapper.i64,
+            'VOID': self._type_mapper.void
         }
         
-        # Runtime function declarations
-        self._declare_runtime_functions()
+        # Runtime functions (exposed for direct access)
+        self.printf = self._runtime.printf
+        self.malloc = self._runtime.malloc
+        self.free = self._runtime.free
+        self.strcpy = self._runtime.strcpy
+        self.display_int = self._runtime.display_int
+        self.display_float = self._runtime.display_float
+        self.display_str = self._runtime.display_str
+        self.newline = self._runtime.newline
         
         # Add a flag to control runtime implementation inclusion
         self.include_runtime_impl = False
@@ -172,69 +159,6 @@ class CodeGenerator:
         if self.builder.block.is_terminated:
             return
         self.builder.cbranch(cond, t, f)
-    
-    def _declare_runtime_functions(self) -> None:
-        """Declare essential runtime functions (printf, malloc, etc.)."""
-        
-        # printf declaration
-        printf_type = ir.FunctionType(
-            ir.IntType(32),
-            [ir.PointerType(ir.IntType(8))],
-            var_arg=True
-        )
-        self.printf = ir.Function(self.module, printf_type, 'printf')
-        
-        # malloc declaration
-        malloc_type = ir.FunctionType(
-            ir.PointerType(ir.IntType(8)),
-            [ir.IntType(64)]
-        )
-        self.malloc = ir.Function(self.module, malloc_type, 'malloc')
-        
-        # free declaration
-        free_type = ir.FunctionType(
-            ir.VoidType(),
-            [ir.PointerType(ir.IntType(8))]
-        )
-        self.free = ir.Function(self.module, free_type, 'free')
-
-        # strcpy declaration for string assignment
-        strcpy_type = ir.FunctionType(
-            ir.PointerType(ir.IntType(8)),
-            [ir.PointerType(ir.IntType(8)), ir.PointerType(ir.IntType(8))]
-        )
-        self.strcpy = ir.Function(self.module, strcpy_type, 'strcpy')
-        
-        # 4GL-specific runtime functions
-        self._declare_4gl_runtime()
-    
-    def _declare_4gl_runtime(self) -> None:
-        """Declare 4GL-specific runtime support functions."""
-        
-        # display_integer(i32) -> void
-        display_int_type = ir.FunctionType(
-            ir.VoidType(),
-            [ir.IntType(32)]
-        )
-        self.display_int = ir.Function(self.module, display_int_type, 'display_integer')
-        
-        # display_float(double) -> void
-        display_float_type = ir.FunctionType(
-            ir.VoidType(),
-            [ir.DoubleType()]
-        )
-        self.display_float = ir.Function(self.module, display_float_type, 'display_float')
-        
-        # display_string(i8*) -> void
-        display_str_type = ir.FunctionType(
-            ir.VoidType(),
-            [ir.PointerType(ir.IntType(8))]
-        )
-        self.display_str = ir.Function(self.module, display_str_type, 'display_string')
-        
-        # newline() -> void
-        newline_type = ir.FunctionType(ir.VoidType(), [])
-        self.newline = ir.Function(self.module, newline_type, 'newline')
 
     def _store_value(self, ptr: ir.Value, value: ir.Value) -> None:
         """Store `value` into memory pointed by `ptr` with type-safety checks.
@@ -974,17 +898,24 @@ class CodeGenerator:
         return ptr
     
     def _get_llvm_type(self, type_name: str, size: Optional[int] = None) -> ir.Type:
-        """Map 4GL type to LLVM type."""
+        """Map 4GL type to LLVM type.
         
-        if type_name in self.type_map:
-            base_type = self.type_map[type_name]
-            if type_name == 'CHAR' and size:
-                int_size = int(size) if isinstance(size, str) else size
-                return ir.ArrayType(base_type, int_size)
-            return base_type
+        Uses LLVMTypeMapper for consistent type mapping.
+        """
+        # Normalize type name
+        upper_name = (type_name or 'INTEGER').upper()
+        
+        # Handle CHAR arrays specially
+        if upper_name == 'CHAR' and size:
+            int_size = int(size) if isinstance(size, str) else size
+            return ir.ArrayType(self._type_mapper.i8, int_size)
+        
+        # Use cached type_map for primitives
+        if upper_name in self.type_map:
+            return self.type_map[upper_name]
         
         # Default to i32 for unknown types
-        return ir.IntType(32)
+        return self._type_mapper.i32
 
     # ===== Symbol table helpers =====
     def _find_variable(self, name: str):
@@ -1071,21 +1002,13 @@ class CodeGenerator:
             builder.ret_void()
 
 class CompilationEngine:
-    """Handles the complete compilation pipeline from source to executable."""
+    """Handles the complete compilation pipeline from source to executable.
+    
+    Uses LLVMBackend for LLVM initialization and target setup.
+    """
     
     def __init__(self):
-        # Initialize LLVM targets
-        try:
-            # In newer versions of llvmlite, initialization is automatic
-            # But we still try to initialize for compatibility
-            if hasattr(llvm, 'initialize'):
-                llvm.initialize()
-            if hasattr(llvm, 'initialize_native_target'):
-                llvm.initialize_native_target()
-            if hasattr(llvm, 'initialize_native_asmprinter'):
-                llvm.initialize_native_asmprinter()
-        except Exception:
-            pass  # If this fails, we'll fall back to generic settings
+        # LLVM initialization is handled by LLVMBackend._init_llvm()
         
         self.target_machine = None
         self._setup_target()
