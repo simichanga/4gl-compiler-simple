@@ -449,6 +449,95 @@ class SemanticAnalyzer:
             func_locals = getattr(func_def, 'locals', None) or getattr(func_def, 'definitions', []) or []
             for var_decl in func_locals:
                 self._declare_variable(var_decl, is_global=False)
+
+            # Heuristic pass: detect RETURN of a local CHAR variable and
+            # emit a warning now. This ensures the diagnostic is present
+            # even if later inference paths change.
+            try:
+                from src.parser.ast_nodes import ReturnStatement, Variable
+                from src.types.primitives import CharType
+            except Exception:
+                ReturnStatement = None
+                Variable = None
+                CharType = None
+
+            # Build map of local variable names -> declared type
+            local_char_names = set()
+            for v in func_locals:
+                ty = self._resolve_type(getattr(v, 'type_name', 'INTEGER'), getattr(v, 'size', None))
+                try:
+                    if CharType and isinstance(ty, CharType):
+                        local_char_names.add(v.name)
+                except Exception:
+                    pass
+
+            # Scan immediate function body for RETURNs returning those locals
+            func_body = getattr(func_def, 'body', None) or getattr(func_def, 'statements', []) or []
+            for s in func_body:
+                if ReturnStatement and isinstance(s, ReturnStatement):
+                    expr = getattr(s, 'expression', None) or getattr(s, 'value', None)
+                    if Variable and isinstance(expr, Variable) and expr.name in local_char_names:
+                        self._warn(
+                            f"Returning local CHAR '{expr.name}' may be unsafe; a heap copy will be used at runtime"
+                        )
+
+            # Heuristic: detect returning local RECORDs or fields of local RECORDs.
+            try:
+                from src.types.compound import RecordType, ArrayType as SemanticArrayType
+                from src.parser.ast_nodes import FieldAccess, ArrayAccess, Variable, ReturnStatement
+            except Exception:
+                RecordType = None
+                SemanticArrayType = None
+                FieldAccess = None
+                ArrayAccess = None
+                Variable = None
+                ReturnStatement = None
+
+            # Collect local record variable names
+            local_record_names = set()
+            for v in func_locals:
+                ty = self._resolve_type(getattr(v, 'type_name', 'INTEGER'), getattr(v, 'size', None))
+                try:
+                    if RecordType and isinstance(ty, RecordType):
+                        local_record_names.add(v.name)
+                    # Array of records
+                    if SemanticArrayType and isinstance(ty, SemanticArrayType):
+                        elem = getattr(ty, 'element_type', None)
+                        if RecordType and isinstance(elem, RecordType):
+                            local_record_names.add(v.name)
+                except Exception:
+                    pass
+
+            for s in func_body:
+                if ReturnStatement and isinstance(s, ReturnStatement):
+                    expr = getattr(s, 'expression', None) or getattr(s, 'value', None)
+                    # Returning a local record variable
+                    if Variable and isinstance(expr, Variable) and expr.name in local_record_names:
+                        self._warn(
+                            f"Returning local RECORD '{expr.name}' may be unsafe; a heap copy or deep copy will be used at runtime"
+                        )
+                    # Returning an array element whose base is a local record array
+                    if isinstance(expr, ArrayAccess):
+                        base = getattr(expr, 'base', None)
+                        # resolve leftmost variable name
+                        cur = base
+                        base_name = None
+                        while cur and type(cur).__name__ in ('FieldAccess', 'ArrayAccess'):
+                            cur = getattr(cur, 'base', None)
+                        if cur and type(cur).__name__ == 'Variable':
+                            base_name = cur.name
+                        if base_name and base_name in local_record_names:
+                            self._warn(
+                                f"Returning element of local RECORD array '{base_name}' may be unsafe; a heap copy or deep copy will be used at runtime"
+                            )
+                    # Returning a field of a local record (e.g., r.field)
+                    if FieldAccess and isinstance(expr, FieldAccess):
+                        # base could be a variable referring to a local record
+                        base = getattr(expr, 'base', None)
+                        if Variable and isinstance(base, Variable) and base.name in local_record_names:
+                            self._warn(
+                                f"Returning field '{expr.field}' of local RECORD '{base.name}' may be unsafe; a heap copy or deep copy will be used at runtime"
+                            )
             
             # Validate statements - AST uses 'body', legacy uses 'statements'
             func_body = getattr(func_def, 'body', None) or getattr(func_def, 'statements', []) or []
@@ -461,7 +550,7 @@ class SemanticAnalyzer:
         """Validate a statement."""
         stmt_type = type(stmt).__name__
         
-        if stmt_type == "Assignment":
+        if stmt_type in ("Assignment", "LetStatement"):
             self._validate_assignment(stmt)
         elif stmt_type == "DisplayStatement":
             self._validate_display(stmt)
@@ -484,13 +573,18 @@ class SemanticAnalyzer:
     
     def _validate_assignment(self, stmt) -> None:
         """Validate an assignment statement."""
+        # Support both legacy `Assignment` (target/value) and current
+        # `LetStatement` (variable/expression) AST shapes.
+        target = getattr(stmt, 'target', None) or getattr(stmt, 'variable', None)
+        value = getattr(stmt, 'value', None) or getattr(stmt, 'expression', None)
+
         # Check target exists
-        target_type = self._check_lvalue(stmt.target)
-        
+        target_type = self._check_lvalue(target)
+
         # Check expression type
-        if stmt.value:
-            value_type = self._infer_type(stmt.value)
-            
+        if value:
+            value_type = self._infer_type(value)
+
             # Type compatibility check
             if target_type and value_type:
                 if not self._types_compatible(value_type, target_type):
@@ -576,6 +670,9 @@ class SemanticAnalyzer:
         ret_value = getattr(stmt, 'expression', None) or getattr(stmt, 'value', None)
         
         if ret_value:
+            # Infer the returned expression type for compatibility checks
+            value_type = self._infer_type(ret_value)
+
             if return_type.is_void():
                 # Function returns value without declared return type
                 # This is common in 4GL - just warn, don't error
@@ -584,12 +681,80 @@ class SemanticAnalyzer:
                     f"but no return type is declared"
                 )
             else:
-                value_type = self._infer_type(ret_value)
                 if value_type and not self._types_compatible(value_type, return_type):
                     self._warn(
                         f"Returning {value_type.kind.name} from function "
                         f"expecting {return_type.kind.name}"
                     )
+
+            # Safety check: returning a pointer/aggregate referring to a
+            # local variable can be unsafe. Detect common case: returning
+            # a local CHAR (fixed-size array) or CHAR array element. In
+            # such cases, emit a warning so codegen can perform a heap
+            # copy or the CLI can treat the warning as fatal per flags.
+            try:
+                from src.parser.ast_nodes import Variable, ArrayAccess
+                from src.types.primitives import CharType
+                from src.types.base import ArrayType as SemanticArrayType
+            except Exception:
+                Variable = None
+                ArrayAccess = None
+                CharType = None
+                SemanticArrayType = None
+
+            # Handle returning a variable that is a local CHAR
+            if Variable and isinstance(ret_value, Variable):
+                sym = self._symbols.lookup(ret_value.name)
+                if sym and hasattr(sym, 'is_global') and not sym.is_global:
+                    declared = getattr(sym, 'declared_type', None)
+                    if declared is not None:
+                        is_char_local = False
+                        try:
+                            if CharType and isinstance(declared, CharType):
+                                is_char_local = True
+                            # Array of CHAR stored as ArrayType
+                            if SemanticArrayType and isinstance(declared, SemanticArrayType):
+                                # Element type might be CharType
+                                elem = getattr(declared, 'element_type', None)
+                                if CharType and isinstance(elem, CharType):
+                                    is_char_local = True
+                        except Exception:
+                            is_char_local = False
+
+                        if is_char_local:
+                            self._warn(
+                                f"Returning local CHAR '{ret_value.name}' may be unsafe; "
+                                f"a heap copy will be used at runtime"
+                            )
+
+            # Handle returning an array access whose base is a local CHAR array
+            if ArrayAccess and isinstance(ret_value, ArrayAccess):
+                base = getattr(ret_value, 'base', None)
+                # resolve base variable if possible
+                base_name = None
+                if base and type(base).__name__ == 'Variable':
+                    base_name = base.name
+                elif base and type(base).__name__ == 'FieldAccess':
+                    cur = base
+                    while cur and type(cur).__name__ in ('FieldAccess', 'ArrayAccess'):
+                        cur = getattr(cur, 'base', None)
+                    if cur and type(cur).__name__ == 'Variable':
+                        base_name = cur.name
+
+                if base_name:
+                    sym = self._symbols.lookup(base_name)
+                    if sym and hasattr(sym, 'is_global') and not sym.is_global:
+                        declared = getattr(sym, 'declared_type', None)
+                        if declared is not None and SemanticArrayType and isinstance(declared, SemanticArrayType):
+                            elem = getattr(declared, 'element_type', None)
+                            try:
+                                if CharType and isinstance(elem, CharType):
+                                    self._warn(
+                                        f"Returning element of local CHAR array '{base_name}' may be unsafe; "
+                                        f"a heap copy will be used at runtime"
+                                    )
+                            except Exception:
+                                pass
         else:
             if not return_type.is_void():
                 self._error(
@@ -656,30 +821,95 @@ class SemanticAnalyzer:
                 self._warn(f"Undefined variable '{node.name}'")
                 return None
             return sym.declared_type
-        
         elif node_type == "ArrayAccess":
-            sym = self._symbols.lookup(node.array_name)
-            if not sym:
-                # Missing array reference on the left-hand side should be
-                # a warning to match historical CLI semantics.
-                self._warn(f"Undefined array '{node.array_name}'")
+            # ArrayAccess AST has `base` (an expression) and `index`.
+            base = getattr(node, 'base', None)
+            # If base is a simple variable, lookup its symbol
+            if base and type(base).__name__ == 'Variable':
+                sym = self._symbols.lookup(base.name)
+                if not sym:
+                    self._warn(f"Undefined array '{base.name}'")
+                    return None
+                if not isinstance(sym, VariableSymbol) or not sym.is_array:
+                    self._error(
+                        SemanticErrorKind.NOT_AN_ARRAY,
+                        f"'{base.name}' is not an array",
+                        node,
+                        base.name
+                    )
+                    return None
+
+                # Check index type
+                self._infer_type(node.index)
+
+                # Return element type
+                if isinstance(sym.declared_type, ArrayType):
+                    return sym.declared_type.element_type
                 return None
-            
-            if not isinstance(sym, VariableSymbol) or not sym.is_array:
-                self._error(
-                    SemanticErrorKind.NOT_AN_ARRAY,
-                    f"'{node.array_name}' is not an array",
-                    node,
-                    node.array_name
-                )
-                return None
-            
-            # Check index type
-            self._infer_type(node.index)
-            
-            # Return element type
-            if isinstance(sym.declared_type, ArrayType):
-                return sym.declared_type.element_type
+
+            # If base is a FieldAccess (e.g., arr[1].field), handle later in FieldAccess branch
+            # Otherwise, unsupported base
+            self._error(
+                SemanticErrorKind.INVALID_OPERATION,
+                "Invalid array access target",
+                node
+            )
+            return None
+
+        elif node_type == 'FieldAccess':
+            # FieldAccess has `base` (expression) and `field` name
+            base = getattr(node, 'base', None)
+            field_name = getattr(node, 'field', None)
+            # If base is a variable, lookup its declared type
+            if base and type(base).__name__ == 'Variable':
+                sym = self._symbols.lookup(base.name)
+                if not sym:
+                    self._warn(f"Undefined variable '{base.name}'")
+                    return None
+                declared = getattr(sym, 'declared_type', None)
+                try:
+                    from src.types.compound import RecordType
+                    if isinstance(declared, RecordType):
+                        # Find the field type
+                        fld = declared.get_field(field_name)
+                        if not fld:
+                            self._error(
+                                SemanticErrorKind.INVALID_OPERATION,
+                                f"Record '{base.name}' has no field '{field_name}'",
+                                node,
+                                field_name
+                            )
+                            return None
+                        return fld.field_type
+                except Exception:
+                    pass
+
+            # If base is an ArrayAccess (e.g., arr[idx].field), try to resolve element type
+            if base and type(base).__name__ == 'ArrayAccess':
+                # Reuse logic: check lvalue of base to get element type
+                elem_type = self._check_lvalue(base)
+                try:
+                    from src.types.compound import RecordType
+                    if isinstance(elem_type, RecordType):
+                        # Find field type
+                        fld = elem_type.get_field(field_name)
+                        if not fld:
+                            self._error(
+                                SemanticErrorKind.INVALID_OPERATION,
+                                f"Record element has no field '{field_name}'",
+                                node,
+                                field_name
+                            )
+                            return None
+                        return fld.field_type
+                except Exception:
+                    pass
+
+            self._error(
+                SemanticErrorKind.INVALID_OPERATION,
+                "Invalid field access target",
+                node
+            )
             return None
         
         self._error(
@@ -719,27 +949,51 @@ class SemanticAnalyzer:
             return sym.declared_type
         
         elif expr_type == "ArrayAccess":
-            sym = self._symbols.lookup(expr.array_name)
+            # Parser's ArrayAccess has `base` (an expression) and `index`.
+            base = getattr(expr, 'base', None)
+            # Resolve base variable name if possible
+            base_name = None
+            if base and type(base).__name__ == 'Variable':
+                base_name = base.name
+            elif base and type(base).__name__ == 'FieldAccess':
+                # For field accesses like r.field, base is handled in FieldAccess logic
+                # but for arrays of records we can still attempt to resolve the root variable
+                # by walking to the leftmost Variable.
+                cur = base
+                while cur and type(cur).__name__ in ('FieldAccess', 'ArrayAccess'):
+                    cur = getattr(cur, 'base', None)
+                if cur and type(cur).__name__ == 'Variable':
+                    base_name = cur.name
+
+            if not base_name:
+                self._error(
+                    SemanticErrorKind.UNDEFINED_VARIABLE,
+                    "Undefined array base",
+                    expr,
+                )
+                return None
+
+            sym = self._symbols.lookup(base_name)
             if not sym:
                 self._error(
                     SemanticErrorKind.UNDEFINED_VARIABLE,
-                    f"Undefined array '{expr.array_name}'",
+                    f"Undefined array '{base_name}'",
                     expr,
-                    expr.array_name
+                    base_name,
                 )
                 return None
-            
+
             if not isinstance(sym, VariableSymbol) or not sym.is_array:
                 self._error(
                     SemanticErrorKind.NOT_AN_ARRAY,
-                    f"'{expr.array_name}' is not an array",
+                    f"'{base_name}' is not an array",
                     expr,
-                    expr.array_name
+                    base_name,
                 )
                 return None
-            
+
             self._infer_type(expr.index)
-            
+
             if isinstance(sym.declared_type, ArrayType):
                 return sym.declared_type.element_type
             return self._types.integer
