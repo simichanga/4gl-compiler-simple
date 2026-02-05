@@ -105,7 +105,11 @@ class Parser:
     # ========== Top Level Parsing ==========
 
     def parse(self) -> Program:
-        """Parse the entire program."""
+        """Parse the entire program.
+
+        Allow flexible ordering so `MAIN` may appear before or after
+        function definitions (supports forward-declared calls).
+        """
         definitions: List[Definition] = []
         main_block: Optional[MainBlock] = None
 
@@ -113,26 +117,34 @@ class Parser:
         while self.match(TokenType.NEWLINE):
             self.advance()
 
-        # Parse definitions (functions and global variables)
-        while not self.match(TokenType.MAIN, TokenType.EOF):
-            # Skip interstitial newlines between top-level definitions
-            while self.match(TokenType.NEWLINE):
+        # Parse everything until EOF. MAIN may appear anywhere.
+        while not self.match(TokenType.EOF):
+            # Skip blank lines
+            if self.match(TokenType.NEWLINE):
                 self.advance()
+                continue
+
             if self.match(TokenType.FUNCTION):
                 definitions.append(self.parse_function_def())
-            elif self.match(TokenType.DEFINE):
-                # Global variable(s) - treat as function-level for now
-                decls = self.parse_variable_decl()
-                # parse_variable_decl now returns a list of VariableDecl
-                definitions.extend(decls)
-            elif self.match(TokenType.RECORD):
-                definitions.append(self.parse_record_def())
-            else:
-                raise self.error(f"Unexpected token {self.current_token.type.name}")
+                continue
 
-        # Parse MAIN block if present
-        if self.match(TokenType.MAIN):
-            main_block = self.parse_main_block()
+            if self.match(TokenType.DEFINE):
+                decls = self.parse_variable_decl()
+                definitions.extend(decls)
+                continue
+
+            if self.match(TokenType.RECORD):
+                definitions.append(self.parse_record_def())
+                continue
+
+            if self.match(TokenType.MAIN):
+                if main_block is not None:
+                    raise self.error("Multiple MAIN blocks not allowed")
+                main_block = self.parse_main_block()
+                continue
+
+            # Unknown top-level token
+            raise self.error(f"Unexpected token {self.current_token.type.name}")
 
         return Program(definitions=definitions, main=main_block, line=1, column=1)
 
