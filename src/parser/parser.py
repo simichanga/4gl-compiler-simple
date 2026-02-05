@@ -19,6 +19,7 @@ from parser.ast_nodes import (BinaryOp, CallStatement, Definition,
                                   LetStatement, Literal, MainBlock, Program,
                                   ReturnStatement, Statement, UnaryOp,
                                   Variable, VariableDecl, WhileStatement)
+from parser.ast_nodes import RecordDef
 from src.diagnostics import Diagnostic
 from src.logging_config import get_logger
 
@@ -125,6 +126,8 @@ class Parser:
                 decls = self.parse_variable_decl()
                 # parse_variable_decl now returns a list of VariableDecl
                 definitions.extend(decls)
+            elif self.match(TokenType.RECORD):
+                definitions.append(self.parse_record_def())
             else:
                 raise self.error(f"Unexpected token {self.current_token.type.name}")
 
@@ -263,6 +266,48 @@ class Parser:
             )
 
         raise self.error("Expected parameter name or type")
+
+    def parse_record_def(self) -> RecordDef:
+        """Parse RECORD Name ... END RECORD
+
+        Fields are specified as lines with `identifier type` pairs, one per line.
+        """
+        start_token = self.expect(TokenType.RECORD)
+
+        name_token = self.expect(TokenType.IDENTIFIER)
+        record_name = name_token.value
+
+        fields: List[VariableDecl] = []
+
+        # Fields until END RECORD
+        while not self.match(TokenType.END, TokenType.EOF):
+            # Skip blank lines
+            if self.match(TokenType.NEWLINE):
+                self.advance()
+                continue
+
+            # Expect field name
+            field_name_token = self.expect(TokenType.IDENTIFIER)
+            # Field type (reuse parse_type)
+            type_name, size = self.parse_type()
+
+            fields.append(
+                VariableDecl(
+                    name=field_name_token.value,
+                    type_name=type_name,
+                    size=size,
+                    line=field_name_token.line,
+                    column=field_name_token.column,
+                )
+            )
+
+        # Consume END and RECORD
+        self.expect(TokenType.END)
+        # Some sources may write END RECORD or ENDRECORD; parser expects RECORD token
+        if self.match(TokenType.RECORD):
+            self.advance()
+
+        return RecordDef(name=record_name, fields=fields, line=start_token.line, column=start_token.column)
 
     def parse_variable_decl(self) -> List[VariableDecl]:
         """Parse DEFINE variable_name type[(size)][, var2 type2, ...].

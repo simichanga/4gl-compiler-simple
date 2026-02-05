@@ -26,6 +26,20 @@ class VariableDecl(Definition):
     type_name: str = ""
     size: Optional[int] = None
 
+
+@dataclass
+class RecordDef(Definition):
+    """AST node for a RECORD definition.
+
+    Example:
+        RECORD MyRec
+          field1 CHAR(10)
+          field2 INTEGER
+        END RECORD
+    """
+    name: str = ""
+    fields: List[VariableDecl] = field(default_factory=list)
+
 @dataclass
 class FunctionDef(Definition):
     name: str = ""

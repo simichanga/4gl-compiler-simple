@@ -230,6 +230,21 @@ class SemanticAnalyzer:
                 self._declare_variable(defn, is_global=True)
             elif defn_type == 'FunctionDef':
                 self._declare_function(defn)
+            elif defn_type == 'RecordDef':
+                # Register record type in the type registry
+                try:
+                    from src.types.compound import RecordField, RecordType
+
+                    fields = []
+                    for f in getattr(defn, 'fields', []) or []:
+                        # Resolve field types
+                        field_type = self._resolve_type(getattr(f, 'type_name', 'INTEGER'), getattr(f, 'size', None))
+                        fields.append(RecordField(name=f.name, field_type=field_type))
+
+                    record_type = RecordType(name=defn.name, fields=fields)
+                    self._types.register(defn.name, record_type)
+                except Exception as e:
+                    self._warn(f"Failed to register record {getattr(defn, 'name', '')}: {e}")
         
         # Legacy support for separate globals/functions attributes
         for var_decl in getattr(program, 'globals', []) or []:

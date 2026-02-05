@@ -33,6 +33,7 @@ class TokenType(Enum):
     DISPLAY = auto()
     LET = auto()
     CALL = auto()
+    RECORD = auto()
 
     # Operators
     PLUS = auto()
