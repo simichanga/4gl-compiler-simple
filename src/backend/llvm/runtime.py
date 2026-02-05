@@ -117,6 +117,11 @@ class LLVMRuntimeDecls:
         memcpy_type = ir.FunctionType(t.i8_ptr, [t.i8_ptr, t.i8_ptr, t.i64])
         self.memcpy = ir.Function(self._module, memcpy_type, 'memcpy')
         self._functions['memcpy'] = self.memcpy
+        
+        # strcmp(const char*, const char*) -> int
+        strcmp_type = ir.FunctionType(t.i32, [t.i8_ptr, t.i8_ptr])
+        self.strcmp = ir.Function(self._module, strcmp_type, 'strcmp')
+        self._functions['strcmp'] = self.strcmp
     
     def _declare_4gl_runtime(self) -> None:
         """Declare 4GL-specific runtime functions."""
@@ -142,6 +147,21 @@ class LLVMRuntimeDecls:
             self._module, display_str_type, 'display_string'
         )
         self._functions['display_string'] = self.display_str
+
+        # Positioned display variants: display_string_at(row,col,str)
+        display_str_at_type = ir.FunctionType(t.void, [t.i32, t.i32, t.i8_ptr])
+        self.display_str_at = ir.Function(self._module, display_str_at_type, 'display_string_at')
+        self._functions['display_string_at'] = self.display_str_at
+
+        # display_integer_at(row,col,int) -> void
+        display_int_at_type = ir.FunctionType(t.void, [t.i32, t.i32, t.i32])
+        self.display_int_at = ir.Function(self._module, display_int_at_type, 'display_integer_at')
+        self._functions['display_integer_at'] = self.display_int_at
+
+        # display_float_at(row,col,double) -> void
+        display_float_at_type = ir.FunctionType(t.void, [t.i32, t.i32, t.double])
+        self.display_float_at = ir.Function(self._module, display_float_at_type, 'display_float_at')
+        self._functions['display_float_at'] = self.display_float_at
         
         # newline() -> void
         newline_type = ir.FunctionType(t.void, [])

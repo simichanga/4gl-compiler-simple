@@ -14,6 +14,8 @@ declare i8* @"memset"(i8* %".1", i32 %".2", i64 %".3")
 
 declare i8* @"memcpy"(i8* %".1", i8* %".2", i64 %".3")
 
+declare i32 @"strcmp"(i8* %".1", i8* %".2")
+
 declare void @"display_integer"(i32 %".1")
 
 declare void @"display_float"(double %".1")
@@ -25,6 +27,12 @@ entry:
   %".4" = call i32 (i8*, ...) @"printf"(i8* %".3", i8* %".1")
   ret void
 }
+
+declare void @"display_string_at"(i32 %".1", i32 %".2", i8* %".3")
+
+declare void @"display_integer_at"(i32 %".1", i32 %".2", i32 %".3")
+
+declare void @"display_float_at"(i32 %".1", i32 %".2", double %".3")
 
 define void @"newline"()
 {

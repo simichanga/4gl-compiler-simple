@@ -25,6 +25,7 @@ from src.parser.ast_nodes import (
     ForStatement, ReturnStatement, CallStatement,
     BinaryOp, UnaryOp, Literal, Variable, FunctionCall
 )
+from src.parser.ast_nodes import PromptStatement
 
 from src.logging_config import get_logger
 from src.diagnostics import Diagnostic
@@ -111,6 +112,8 @@ class CodeGenerator:
             'INTEGER': self._type_mapper.i32,
             'SMALLINT': self._type_mapper.i16,
             'FLOAT': self._type_mapper.double,
+            'DECIMAL': self._type_mapper.double,
+            'MONEY': self._type_mapper.double,
             'CHAR': self._type_mapper.i8,
             'VARCHAR': self._type_mapper.i8,
             'STRING': self._type_mapper.i8_ptr,
@@ -128,6 +131,13 @@ class CodeGenerator:
         self.strcpy = self._runtime.strcpy
         self.memset = self._runtime.memset
         self.memcpy = self._runtime.memcpy
+        self.read_int = self._runtime.read_int
+        self.read_float = self._runtime.read_float
+        self.read_str = self._runtime.read_str
+        # positioned display
+        self.display_str_at = getattr(self._runtime, 'display_str_at', None)
+        self.display_int_at = getattr(self._runtime, 'display_int_at', None)
+        self.display_float_at = getattr(self._runtime, 'display_float_at', None)
         self.display_int = self._runtime.display_int
         self.display_float = self._runtime.display_float
         self.display_str = self._runtime.display_str
@@ -164,7 +174,30 @@ class CodeGenerator:
             return
         if self.builder.block.is_terminated:
             return
-        self.builder.cbranch(cond, t, f)
+        # Ensure condition is an i1 value for LLVM `cbranch`
+        try:
+            ctype = getattr(cond, 'type', None)
+            if isinstance(ctype, ir.IntType) and ctype.width == 1:
+                cond_i1 = cond
+            else:
+                # If integer wider than 1, compare != 0
+                if isinstance(ctype, ir.IntType):
+                    zero = ir.Constant(ctype, 0)
+                    cond_i1 = self.builder.icmp_signed('!=', cond, zero)
+                elif isinstance(ctype, ir.PointerType):
+                    null = ir.Constant(ctype, None)
+                    cond_i1 = self.builder.icmp_signed('!=', cond, null)
+                else:
+                    # Fallback: try to bitcast or zext to i32 then compare
+                    try:
+                        as_i32 = self.builder.zext(cond, ir.IntType(32))
+                        cond_i1 = self.builder.icmp_signed('!=', as_i32, ir.Constant(ir.IntType(32), 0))
+                    except Exception:
+                        cond_i1 = cond
+        except Exception:
+            cond_i1 = cond
+
+        self.builder.cbranch(cond_i1, t, f)
 
     def _store_value(self, ptr: ir.Value, value: ir.Value) -> None:
         """Store `value` into memory pointed by `ptr` with type-safety checks.
@@ -587,6 +620,8 @@ class CodeGenerator:
             self._generate_let_statement(statement)
         elif isinstance(statement, DisplayStatement):
             self._generate_display_statement(statement)
+        elif isinstance(statement, PromptStatement):
+            self._generate_prompt_statement(statement)
         elif isinstance(statement, IfStatement):
             self._generate_if_statement(statement)
         elif isinstance(statement, WhileStatement):
@@ -855,6 +890,78 @@ class CodeGenerator:
             fmt_global.global_constant = True
             fmt_global.initializer = fmt_space
 
+        # If formatted-mode coordinates provided, emit positioned display calls
+        if getattr(stmt, 'row', None) is not None and getattr(stmt, 'col', None) is not None:
+            row_val = self._generate_expression(stmt.row)
+            col_val = self._generate_expression(stmt.col)
+            # Normalize to i32
+            if getattr(row_val, 'type', None) != ir.IntType(32):
+                try:
+                    row_val = self.builder.zext(row_val, ir.IntType(32))
+                except Exception:
+                    row_val = self.builder.trunc(row_val, ir.IntType(32))
+            if getattr(col_val, 'type', None) != ir.IntType(32):
+                try:
+                    col_val = self.builder.zext(col_val, ir.IntType(32))
+                except Exception:
+                    col_val = self.builder.trunc(col_val, ir.IntType(32))
+
+            for i, expr in enumerate(stmt.expressions):
+                value = self._generate_expression(expr)
+                vtype = getattr(value, 'type', None)
+                # Strings / i8* -> display_string_at
+                try:
+                    if isinstance(vtype, ir.PointerType) and isinstance(vtype.pointee, ir.IntType) and vtype.pointee.width == 8:
+                        # CHAR variables may need padding; reuse _generate_display_value's padding logic
+                        if hasattr(expr, 'name'):
+                            ptr, info = self._find_variable(expr.name)
+                            if info is not None and info[0] == 'CHAR' and info[1]:
+                                vsize = int(info[1])
+                                buf_ty = ir.ArrayType(ir.IntType(8), vsize + 1)
+                                temp = self.builder.alloca(buf_ty)
+                                temp_ptr = self.builder.bitcast(temp, ir.PointerType(ir.IntType(8)))
+                                self.builder.call(self.strcpy, [temp_ptr, value])
+                                # pad as in display_value
+                                strlen = self._runtime.string_length
+                                len_val = self.builder.call(strlen, [temp_ptr])
+                                remaining = self.builder.sub(ir.Constant(ir.IntType(32), vsize), len_val)
+                                cond = self.builder.icmp_signed('>', remaining, ir.Constant(ir.IntType(32), 0))
+                                pad_block = self.builder.append_basic_block('pad')
+                                no_pad_block = self.builder.append_basic_block('nopad')
+                                after_pad = self.builder.append_basic_block('afterpad')
+                                self._safe_cbranch(cond, pad_block, no_pad_block)
+                                self.builder.position_at_end(pad_block)
+                                dest_ptr = self.builder.gep(temp_ptr, [len_val])
+                                self.builder.call(self.memset, [dest_ptr, ir.Constant(ir.IntType(32), 32), self.builder.zext(remaining, ir.IntType(64))])
+                                self._safe_branch(after_pad)
+                                self.builder.position_at_end(no_pad_block)
+                                self._safe_branch(after_pad)
+                                self.builder.position_at_end(after_pad)
+                                term_ptr = self.builder.gep(temp_ptr, [ir.Constant(ir.IntType(32), vsize)])
+                                self.builder.store(ir.Constant(ir.IntType(8), 0), term_ptr)
+                                self.builder.call(self.display_str_at, [row_val, col_val, temp_ptr])
+                                continue
+                        # general i8* pointer
+                        self.builder.call(self.display_str_at, [row_val, col_val, value])
+                        continue
+                except Exception:
+                    pass
+
+                # Integer
+                if isinstance(vtype, ir.IntType):
+                    self.builder.call(self.display_int_at, [row_val, col_val, value])
+                    continue
+
+                # Float/double
+                if getattr(vtype, '__class__', None).__name__ == 'DoubleType':
+                    self.builder.call(self.display_float_at, [row_val, col_val, value])
+                    continue
+
+                # Fallback: call display_str on the expression
+                self._generate_display_value(value, expr)
+            return
+
+        # Line-mode / default behavior
         for i, expr in enumerate(stmt.expressions):
             value = self._generate_expression(expr)
             self._generate_display_value(value, expr)
@@ -969,6 +1076,92 @@ class CodeGenerator:
         # Conservatively default to integer display
         self.builder.call(self.display_int, [value])
     
+    def _generate_prompt_statement(self, stmt: PromptStatement) -> None:
+        """Generate code for PROMPT statement: display prompts then read into variables."""
+        # Pair prompts and variables; if lengths differ, iterate min length
+        pairs = list(zip(stmt.prompts or [], stmt.variables or []))
+        for prompt_expr, var_expr in pairs:
+            # Display prompt (no newline)
+            pval = self._generate_expression(prompt_expr)
+            self._generate_display_value(pval, prompt_expr)
+
+            # Resolve variable lvalue pointer and declared info
+            var_ptr, var_info = None, None
+            # var_expr may be Variable AST node or other lvalue
+            try:
+                var_ptr, var_info = self._get_lvalue_ptr(var_expr)
+            except Exception:
+                var_ptr, var_info = self._find_variable(getattr(var_expr, 'name', None))
+
+            if var_ptr is None:
+                # Cannot read into undefined target; emit diagnostic and skip
+                diag = Diagnostic('WARNING', f"PROMPT target undefined: {getattr(var_expr,'name',None)}")
+                self.diagnostics.append(diag)
+                continue
+
+            # Determine declared type name and size (if available)
+            declared_type = None
+            declared_size = None
+            if var_info:
+                try:
+                    declared_type, declared_size = var_info
+                except Exception:
+                    declared_type = var_info
+
+            # Integer read
+            if declared_type and declared_type.upper() in ('INTEGER', 'SMALLINT'):
+                val = self.builder.call(self.read_int, [])
+                self._store_value(var_ptr, val)
+                continue
+
+            # Float / decimal read
+            if declared_type and declared_type.upper() in ('FLOAT', 'DOUBLE', 'REAL', 'SMALLFLOAT', 'DECIMAL', 'MONEY', 'NUMERIC', 'DEC'):
+                val = self.builder.call(self.read_float, [])
+                # If the destination is an integer pointer, convert float -> int
+                try:
+                    dest_pointee = getattr(var_ptr.type, 'pointee', None)
+                    if isinstance(dest_pointee, ir.IntType):
+                        # Convert double to signed integer of appropriate width
+                        dest_int = ir.IntType(dest_pointee.width)
+                        conv = self.builder.fptosi(val, dest_int)
+                        self._store_value(var_ptr, conv)
+                    else:
+                        self._store_value(var_ptr, val)
+                except Exception:
+                    # Fallback: attempt direct store
+                    self._store_value(var_ptr, val)
+                continue
+
+            # String-like read: CHAR/VARCHAR/TEXT or unknown default
+            # Determine buffer pointer and max length (include room for NUL)
+            max_len = None
+            # If declared_size available, use it + 1 for terminator; otherwise fall back to 1024
+            if declared_size:
+                try:
+                    max_len = int(declared_size) + 1
+                except Exception:
+                    max_len = 1024
+            else:
+                max_len = 1024
+
+            # Prepare destination pointer as i8*
+            dest_ptr = var_ptr
+            try:
+                if not (isinstance(dest_ptr.type, ir.PointerType) and isinstance(dest_ptr.type.pointee, ir.IntType) and dest_ptr.type.pointee.width == 8):
+                    dest_ptr = self.builder.bitcast(dest_ptr, ir.PointerType(ir.IntType(8)))
+            except Exception:
+                try:
+                    dest_ptr = self.builder.bitcast(dest_ptr, ir.PointerType(ir.IntType(8)))
+                except Exception:
+                    # Can't bitcast; skip
+                    diag = Diagnostic('WARNING', f"PROMPT target not string-compatible: {getattr(var_expr,'name',None)}")
+                    self.diagnostics.append(diag)
+                    continue
+
+            # Call read_string(dest_ptr, max_len)
+            self.builder.call(self.read_str, [dest_ptr, ir.Constant(ir.IntType(32), max_len)])
+        # PROMPT does not automatically add newline
+
     def _generate_if_statement(self, stmt: IfStatement) -> None:
         """Generate code for IF statement."""
         
@@ -1189,17 +1382,41 @@ class CodeGenerator:
         left = self._generate_expression(expr.left)
         right = self._generate_expression(expr.right)
         
-        # Normalize operator (strip whitespace) and assume integer operations
+        # Normalize operator (strip whitespace)
         op = expr.operator.strip()
+        # Arithmetic: support integer and floating (double) ops and mixed types
         if op in ['+', '-', '*', '/']:
-            if op == '+':
-                return self.builder.add(left, right)
-            elif op == '-':
-                return self.builder.sub(left, right)
-            elif op == '*':
-                return self.builder.mul(left, right)
-            elif op == '/':
-                return self.builder.sdiv(left, right)
+            ltype = getattr(left, 'type', None)
+            rtype = getattr(right, 'type', None)
+
+            l_is_double = isinstance(ltype, ir.DoubleType)
+            r_is_double = isinstance(rtype, ir.DoubleType)
+
+            # If either operand is double, promote both to double and use fp ops
+            if l_is_double or r_is_double:
+                if not l_is_double:
+                    left = self.builder.sitofp(left, ir.DoubleType())
+                if not r_is_double:
+                    right = self.builder.sitofp(right, ir.DoubleType())
+
+                if op == '+':
+                    return self.builder.fadd(left, right)
+                elif op == '-':
+                    return self.builder.fsub(left, right)
+                elif op == '*':
+                    return self.builder.fmul(left, right)
+                elif op == '/':
+                    return self.builder.fdiv(left, right)
+            else:
+                # Integer arithmetic
+                if op == '+':
+                    return self.builder.add(left, right)
+                elif op == '-':
+                    return self.builder.sub(left, right)
+                elif op == '*':
+                    return self.builder.mul(left, right)
+                elif op == '/':
+                    return self.builder.sdiv(left, right)
 
         if op in ['<', '>', '<=', '>=', '==', '<>']:
             # If one side is a pointer to i8 (CHAR) and the other is integer,
@@ -1215,6 +1432,36 @@ class CodeGenerator:
                 # load i8 from pointer and zext to i32
                 loaded = self.builder.load(ptr_val)
                 return self.builder.zext(loaded, ir.IntType(32))
+
+            # If both sides are i8* pointers, use strcmp for string comparisons
+            if isinstance(getattr(ltype, 'pointee', None), ir.IntType) and getattr(ltype.pointee, 'width', None) == 8 \
+               and isinstance(getattr(rtype, 'pointee', None), ir.IntType) and getattr(rtype.pointee, 'width', None) == 8:
+                # Use strcmp(left, right) -> int, compare to 0
+                strcmp_fn = getattr(self._runtime, 'strcmp', None)
+                if strcmp_fn is None:
+                    # Fallback: compare pointers (unsafe)
+                    cmp_res = self.builder.icmp_signed('==', left, right) if op in ('==',) else self.builder.icmp_signed('!=', left, right)
+                    return self.builder.zext(cmp_res, ir.IntType(32))
+
+                cmp_call = self.builder.call(strcmp_fn, [left, right])
+                if op == '==':
+                    cmp_bool = self.builder.icmp_signed('==', cmp_call, ir.Constant(ir.IntType(32), 0))
+                elif op == '<>':
+                    cmp_bool = self.builder.icmp_signed('!=', cmp_call, ir.Constant(ir.IntType(32), 0))
+                else:
+                    # For ordering ops, use sign of strcmp result
+                    if op == '<':
+                        cmp_bool = self.builder.icmp_signed('<', cmp_call, ir.Constant(ir.IntType(32), 0))
+                    elif op == '>':
+                        cmp_bool = self.builder.icmp_signed('>', cmp_call, ir.Constant(ir.IntType(32), 0))
+                    elif op == '<=':
+                        cmp_bool = self.builder.icmp_signed('<=', cmp_call, ir.Constant(ir.IntType(32), 0))
+                    elif op == '>=':
+                        cmp_bool = self.builder.icmp_signed('>=', cmp_call, ir.Constant(ir.IntType(32), 0))
+                    else:
+                        cmp_bool = self.builder.icmp_signed('==', cmp_call, ir.Constant(ir.IntType(32), 0))
+
+                return self.builder.zext(cmp_bool, ir.IntType(32))
 
             # Normalize mismatched pointer/int comparisons
             if getattr(ltype, 'pointee', None) is not None and getattr(getattr(ltype, 'pointee'), 'width', None) == 8 and isinstance(rtype, ir.IntType):
@@ -1480,6 +1727,9 @@ class CodeGenerator:
         if upper_name == 'VARCHAR' and size:
             int_size = int(size) if isinstance(size, str) else size
             return ir.ArrayType(self._type_mapper.i8, int_size + 1)
+        # Map DECIMAL/MONEY/NUMERIC to double for runtime representation
+        if upper_name in ('DECIMAL', 'MONEY', 'NUMERIC', 'DEC'):
+            return self._type_mapper.double
         
         # Use cached type_map for primitives
         if upper_name in self.type_map:

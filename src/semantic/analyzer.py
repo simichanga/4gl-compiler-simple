@@ -582,8 +582,61 @@ class SemanticAnalyzer:
     
     def _validate_display(self, stmt) -> None:
         """Validate a DISPLAY statement."""
+        # Validate displayed expressions
         for expr in stmt.expressions or []:
             self._infer_type(expr)
+
+        # If formatted-mode coordinates are provided (DISPLAY ... AT row,col),
+        # ensure they are integer expressions and, if constant, are >= 1.
+        row = getattr(stmt, 'row', None)
+        col = getattr(stmt, 'col', None)
+        if row is not None or col is not None:
+            if row is None or col is None:
+                self._error(
+                    SemanticErrorKind.INVALID_OPERATION,
+                    "DISPLAY AT requires both row and column",
+                    stmt,
+                )
+                return
+
+            # Infer types for row/col
+            rtype = self._infer_type(row)
+            ctype = self._infer_type(col)
+            # Both should be integers
+            try:
+                if rtype is not None and not rtype.is_integer():
+                    self._error(
+                        SemanticErrorKind.TYPE_MISMATCH,
+                        "DISPLAY AT row must be INTEGER",
+                        stmt,
+                    )
+                if ctype is not None and not ctype.is_integer():
+                    self._error(
+                        SemanticErrorKind.TYPE_MISMATCH,
+                        "DISPLAY AT column must be INTEGER",
+                        stmt,
+                    )
+            except Exception:
+                pass
+
+            # If constant literals, enforce positive 1-based coordinates
+            try:
+                if hasattr(row, 'value'):
+                    if int(row.value) < 1:
+                        self._error(
+                            SemanticErrorKind.INVALID_OPERATION,
+                            f"DISPLAY AT row {int(row.value)} must be >= 1",
+                            stmt,
+                        )
+                if hasattr(col, 'value'):
+                    if int(col.value) < 1:
+                        self._error(
+                            SemanticErrorKind.INVALID_OPERATION,
+                            f"DISPLAY AT column {int(col.value)} must be >= 1",
+                            stmt,
+                        )
+            except Exception:
+                pass
     
     def _validate_prompt(self, stmt) -> None:
         """Validate a PROMPT statement."""
@@ -591,7 +644,34 @@ class SemanticAnalyzer:
             self._infer_type(expr)
         
         for var in getattr(stmt, 'variables', []) or []:
-            self._check_lvalue(var)
+            # Ensure the target variable exists and is assignable (not an array/record)
+            sym = self._symbols.lookup(var.name) if hasattr(var, 'name') else None
+            if not sym:
+                self._error(
+                    SemanticErrorKind.UNDEFINED_VARIABLE,
+                    f"Undefined variable in PROMPT: '{getattr(var, 'name', None)}'",
+                    stmt,
+                )
+                continue
+
+            declared = getattr(sym, 'declared_type', None)
+            try:
+                from src.types.base import ArrayType as SemanticArrayType
+                from src.types.compound import RecordType
+                if isinstance(declared, SemanticArrayType):
+                    self._error(
+                        SemanticErrorKind.INVALID_OPERATION,
+                        f"Cannot PROMPT into array '{var.name}'",
+                        stmt,
+                    )
+                if isinstance(declared, RecordType):
+                    self._error(
+                        SemanticErrorKind.INVALID_OPERATION,
+                        f"Cannot PROMPT into record '{var.name}'",
+                        stmt,
+                    )
+            except Exception:
+                pass
     
     def _validate_if(self, stmt) -> None:
         """Validate an IF statement."""

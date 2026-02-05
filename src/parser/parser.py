@@ -18,7 +18,8 @@ from src.parser.ast_nodes import (BinaryOp, CallStatement, Definition,
                                   FunctionCall, FunctionDef, IfStatement,
                                   LetStatement, Literal, MainBlock, Program,
                                   ReturnStatement, Statement, UnaryOp,
-                                  Variable, VariableDecl, WhileStatement, RecordDef)
+                                  Variable, VariableDecl, WhileStatement, RecordDef,
+                                  PromptStatement)
 from src.diagnostics import Diagnostic
 from src.logging_config import get_logger
 
@@ -340,9 +341,35 @@ class Parser:
         # Storage is inferred by location: module-level DEFINE -> static global; inside functions/main -> local
         decls: List[VariableDecl] = []
 
-        while True:
-            name_token = self.expect(TokenType.IDENTIFIER)
+        # Support shared-type declarations like: DEFINE a, b, c TYPE(...)
+        first_name = self.expect(TokenType.IDENTIFIER)
+        names = [(first_name.value, first_name.line, first_name.column)]
 
+        # If there are additional identifiers separated by commas, collect them
+        if self.match(TokenType.COMMA):
+            while self.match(TokenType.COMMA):
+                self.advance()
+                nt = self.expect(TokenType.IDENTIFIER)
+                names.append((nt.value, nt.line, nt.column))
+
+            # After the identifier list, parse a single shared type for all names
+            type_name, size = self.parse_type()
+            for nm, ln, col in names:
+                decls.append(
+                    VariableDecl(
+                        name=nm,
+                        type_name=type_name,
+                        size=size,
+                        line=start_token.line,
+                        column=col,
+                    )
+                )
+            return decls
+
+        # No shared-type comma list: handle single declaration and possibly more
+        name_token = first_name
+
+        while True:
             # Support array syntax: ARRAY [n] OF type
             if self.match(TokenType.ARRAY):
                 self.advance()
@@ -384,6 +411,7 @@ class Parser:
             # If there's a comma, consume it and continue parsing more declarations
             if self.match(TokenType.COMMA):
                 self.advance()
+                name_token = self.expect(TokenType.IDENTIFIER)
                 continue
 
             break
@@ -500,6 +528,8 @@ class Parser:
             return self.parse_let_statement()
         elif self.match(TokenType.DISPLAY):
             return self.parse_display_statement()
+        elif self.match(TokenType.PROMPT):
+            return self.parse_prompt_statement()
         elif self.match(TokenType.IF):
             return self.parse_if_statement()
         elif self.match(TokenType.WHILE):
@@ -550,9 +580,58 @@ class Parser:
             self.advance()
             expressions.append(self.parse_expression())
 
+        # Optional formatted-mode: DISPLAY ... AT row,col
+        row = None
+        col = None
+        if self.match(TokenType.AT):
+            self.advance()
+            # allow numeric literals or expressions for row/col
+            row = self.parse_expression()
+            self.expect(TokenType.COMMA)
+            col = self.parse_expression()
+
         return DisplayStatement(
-            expressions=expressions, line=start_token.line, column=start_token.column
+            expressions=expressions,
+            row=row,
+            col=col,
+            line=start_token.line,
+            column=start_token.column,
         )
+
+    def parse_prompt_statement(self) -> 'PromptStatement':
+        """Parse PROMPT expr FOR var or PROMPT expr FOR CHAR var"""
+        start_token = self.expect(TokenType.PROMPT)
+        prompts: List[Expression] = []
+        variables: List[Expression] = []
+
+        # Parse one or more prompt expressions separated by commas until FOR
+        prompts.append(self.parse_expression())
+        while self.match(TokenType.COMMA):
+            self.advance()
+            prompts.append(self.parse_expression())
+
+        # Expect FOR keyword
+        self.expect(TokenType.TO) if False else None
+        # The grammar uses 'FOR' keyword; if lexer uses TO for 'FOR', adapt accordingly
+        # Prefer TokenType.FOR
+        self.expect(TokenType.FOR)
+
+        # Variables: possibly prefixed by CHAR keyword
+        if self.match(TokenType.CHAR_KW):
+            self.advance()
+            var_tok = self.expect(TokenType.IDENTIFIER)
+            variables.append(Variable(name=var_tok.value, line=var_tok.line, column=var_tok.column))
+        else:
+            # allow one or more identifiers separated by commas
+            var_tok = self.expect(TokenType.IDENTIFIER)
+            variables.append(Variable(name=var_tok.value, line=var_tok.line, column=var_tok.column))
+            while self.match(TokenType.COMMA):
+                self.advance()
+                var_tok = self.expect(TokenType.IDENTIFIER)
+                variables.append(Variable(name=var_tok.value, line=var_tok.line, column=var_tok.column))
+
+        from src.parser.ast_nodes import PromptStatement
+        return PromptStatement(prompts=prompts, variables=variables, line=start_token.line, column=start_token.column)
 
     def parse_if_statement(self) -> IfStatement:
         """Parse IF condition THEN ... [ELSE ...] END IF."""

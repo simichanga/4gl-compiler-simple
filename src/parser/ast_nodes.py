@@ -71,6 +71,9 @@ class LetStatement(Statement):
 @dataclass
 class DisplayStatement(Statement):
     expressions: List['Expression'] = field(default_factory=list)
+    # Optional formatted-mode coordinates
+    row: Optional['Expression'] = None
+    col: Optional['Expression'] = None
 
 @dataclass
 class IfStatement(Statement):
@@ -98,6 +101,12 @@ class ReturnStatement(Statement):
 class CallStatement(Statement):
     function: str = ""
     arguments: List['Expression'] = field(default_factory=list)
+
+
+@dataclass
+class PromptStatement(Statement):
+    prompts: List['Expression'] = field(default_factory=list)
+    variables: List['Expression'] = field(default_factory=list)
 
 @dataclass
 class Expression(ASTNode):
