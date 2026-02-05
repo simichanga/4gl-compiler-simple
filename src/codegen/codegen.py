@@ -119,8 +119,6 @@ class CodeGenerator:
 
         # Map record type name -> ordered list of field names (upper-case)
         self.record_field_index: Dict[str, List[str]] = {}
-        # Names of globals that should be dynamically allocated at startup
-        self.dynamic_globals: set = set()
         
         # Runtime functions (exposed for direct access)
         self.printf = self._runtime.printf
@@ -263,17 +261,8 @@ class CodeGenerator:
                 else:
                     llvm_type = self._get_llvm_type(definition.type_name, definition.size)
 
-                # If variable marked DYNAMIC, create a global pointer and initialize at runtime
-                if getattr(definition, 'storage', None) == 'DYNAMIC':
-                    gv = ir.GlobalVariable(self.module, ir.PointerType(llvm_type), definition.name)
-                    # initialize to null
-                    try:
-                        gv.initializer = ir.Constant(ir.PointerType(llvm_type), None)
-                    except Exception:
-                        gv.initializer = ir.Constant(ir.PointerType(self._type_mapper.i8), None)
-                    self.dynamic_globals.add(definition.name)
-                else:
-                    gv = ir.GlobalVariable(self.module, llvm_type, definition.name)
+                # Module-level DEFINE -> static global variable
+                gv = ir.GlobalVariable(self.module, llvm_type, definition.name)
 
                 # Try to initialize with a zero-initializer via the type mapper
                 try:
@@ -292,9 +281,7 @@ class CodeGenerator:
                         init_val = ir.Constant(llvm_type, None)
 
                 try:
-                    # For static globals, set initializer
-                    if getattr(definition, 'storage', None) != 'DYNAMIC':
-                        gv.initializer = init_val
+                    gv.initializer = init_val
                 except Exception:
                     # Some composite types may not accept the initializer; ignore
                     pass
@@ -305,17 +292,7 @@ class CodeGenerator:
                     declared_size = int(definition.upper_bound - definition.lower_bound + 1)
                 self._declare_global(definition.name, gv, definition.type_name, declared_size)
 
-        # After globals created, track dynamic allocation requirements (name -> (llvm_type, defn))
-        self._dynamic_alloc_specs = {}
-        for definition in program.definitions:
-            if isinstance(definition, VariableDecl) and getattr(definition, 'storage', None) == 'DYNAMIC':
-                if getattr(definition, 'is_array', False):
-                    elem_ty = self._get_llvm_type(definition.type_name, definition.size)
-                    length = int(definition.upper_bound - definition.lower_bound + 1)
-                    llvm_type = ir.ArrayType(elem_ty, length)
-                else:
-                    llvm_type = self._get_llvm_type(definition.type_name, definition.size)
-                self._dynamic_alloc_specs[definition.name] = (llvm_type, definition)
+        # No dynamic storage keywords: module-level variables are static globals
 
         # Generate all function definitions next
         for definition in program.definitions:
@@ -460,29 +437,6 @@ class CodeGenerator:
         
         # Allocate space for local variables (scoped)
         self.symbols.push_scope()
-        # Initialize dynamic globals (malloc + store pointer into global)
-        for name, spec in getattr(self, '_dynamic_alloc_specs', {}).items():
-            llvm_type, var_def = spec
-            # Compute allocation size in bytes
-            alloc_size = self._sizeof(llvm_type)
-            # Call malloc(size)
-            try:
-                size_const = ir.Constant(self._type_mapper.i64, alloc_size)
-                raw = self.builder.call(self.malloc, [size_const])
-            except Exception:
-                # Fallback to i64 constant of 0 to avoid crashing generation
-                raw = self.builder.call(self.malloc, [ir.Constant(self._type_mapper.i64, int(alloc_size))])
-            # Bitcast to typed pointer
-            try:
-                typed_ptr = self.builder.bitcast(raw, ir.PointerType(llvm_type))
-            except Exception:
-                typed_ptr = self.builder.bitcast(raw, ir.PointerType(self._type_mapper.i8))
-            # Store into the global variable (which is a pointer global)
-            try:
-                gv = self.module.get_global(name)
-                self.builder.store(typed_ptr, gv)
-            except KeyError:
-                pass
         for local_var in main_block.locals:
             self._allocate_variable(local_var)
         
@@ -655,35 +609,53 @@ class CodeGenerator:
             var_ptr, var_info = self._get_lvalue_ptr(stmt.variable)
 
         if var_ptr is None:
-            # Create a global variable (fallback) and record diagnostic
-            # Try to derive a reasonable name from the LHS expression
+            # Previously this raised an error and aborted codegen. Instead,
+            # emit a non-fatal diagnostic (warning) and synthesize a module-
+            # level global so code generation can continue for compatibility
+            # with CLI behavior. The semantic analyzer now emits the warning
+            # so this is a best-effort fallback.
             name = None
             if isinstance(stmt.variable, str):
                 name = stmt.variable
             else:
-                # Try common attributes
-                name = getattr(stmt.variable, 'name', None)
-                if name is None:
-                    name = getattr(stmt.variable, 'field', None)
-                if name is None and hasattr(stmt.variable, 'base') and hasattr(stmt.variable.base, 'name'):
-                    name = stmt.variable.base.name
-                if name is None:
-                    name = 'unknown'
-            msg = f"Implicit global created for assignment to: {name}"
-            if not any(d.message == msg for d in self.diagnostics):
-                diag = Diagnostic('WARNING', msg, metadata={"event": "implicit_global_created", "variable": name})
-                self.diagnostics.append(diag)
-                try:
-                    logger.warning(msg, extra={"diagnostic": diag.to_dict()})
-                except Exception:
-                    pass
-            var_ptr = ir.GlobalVariable(
-                self.module,
-                ir.IntType(32),
-                name
-            )
-            var_ptr.initializer = ir.Constant(ir.IntType(32), 0)
-            self._declare_global(name, var_ptr, 'INTEGER', None)
+                name = getattr(stmt.variable, 'name', None) or getattr(stmt.variable, 'field', None)
+            msg = f"Undefined variable in assignment: {name or '<unknown>'}"
+            diag = Diagnostic('WARNING', msg, metadata={"event": "undefined_variable", "variable": name})
+            self.diagnostics.append(diag)
+            try:
+                logger.warning(msg, extra={"diagnostic": diag.to_dict()})
+            except Exception:
+                logger.warning(msg)
+
+            # Synthesize a global with a type matching the RHS value when possible
+            gv_type = None
+            try:
+                if getattr(value, 'type', None) is not None:
+                    # Use the value's LLVM type as the global's storage type
+                    gv_type = value.type
+                else:
+                    gv_type = ir.IntType(32)
+            except Exception:
+                gv_type = ir.IntType(32)
+
+            try:
+                gv = ir.GlobalVariable(self.module, gv_type, name)
+                # Set a reasonable initializer
+                if isinstance(gv_type, ir.IntType):
+                    gv.initializer = ir.Constant(gv_type, 0)
+                else:
+                    try:
+                        gv.initializer = ir.Constant(gv_type, None)
+                    except Exception:
+                        pass
+            except Exception:
+                # Fallback to i32 global if direct construction fails
+                gv = ir.GlobalVariable(self.module, ir.IntType(32), name)
+                gv.initializer = ir.Constant(ir.IntType(32), 0)
+
+            # Register synthesized global and use it as the lvalue pointer
+            self._declare_global(name, gv, None, None)
+            var_ptr = gv
         
         # Store the value
         # Heuristic: if the destination is an array alloca (CHAR array), handle
@@ -1134,24 +1106,7 @@ class CodeGenerator:
         """Generate code for variable access."""
         # Use symbol-table helper to resolve declaration and pointer
         var_ptr, var_info = self._find_variable(expr.name)
-        # If this is a dynamically-allocated global, load the heap pointer first
-        if expr.name in getattr(self, 'dynamic_globals', set()):
-            if var_ptr is not None:
-                # var_ptr is a global pointer to the heap object; load it
-                heap_ptr = self.builder.load(var_ptr)
-                # If CHAR array, return i8* pointer
-                if var_info is not None:
-                    var_type, var_size = var_info
-                    if var_type == 'CHAR' and var_size:
-                        try:
-                            return self.builder.bitcast(heap_ptr, ir.PointerType(ir.IntType(8)))
-                        except Exception:
-                            return heap_ptr
-                # Otherwise load value from heap pointer
-                try:
-                    return self.builder.load(heap_ptr)
-                except Exception:
-                    return heap_ptr
+        # No dynamic storage keywords: globals are static; handle CHAR locals/globals uniformly
 
         if var_info is not None:
             var_type, var_size = var_info

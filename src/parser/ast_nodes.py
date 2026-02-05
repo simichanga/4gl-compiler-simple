@@ -29,8 +29,7 @@ class VariableDecl(Definition):
     is_array: bool = False
     lower_bound: Optional[int] = None
     upper_bound: Optional[int] = None
-    # Storage class: 'STATIC' or 'DYNAMIC' (None means default STATIC)
-    storage: Optional[str] = None
+    # Storage class is inferred from the declaration location (module vs local)
 
 
 @dataclass

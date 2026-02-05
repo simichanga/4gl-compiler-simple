@@ -326,12 +326,7 @@ class Parser:
         Returns a list of VariableDecl for each name/type pair on the DEFINE line.
         """
         start_token = self.expect(TokenType.DEFINE)
-        # Optional storage class after DEFINE: STATIC or DYNAMIC
-        storage = None
-        if self.match(TokenType.STATIC, TokenType.DYNAMIC):
-            storage_token = self.current_token
-            storage = storage_token.type.name
-            self.advance()
+        # Storage is inferred by location: module-level DEFINE -> static global; inside functions/main -> local
         decls: List[VariableDecl] = []
 
         while True:
@@ -358,7 +353,6 @@ class Parser:
                         is_array=True,
                         lower_bound=1,
                         upper_bound=length,
-                        storage=storage,
                         line=start_token.line,
                         column=name_token.column,
                     )
@@ -371,7 +365,6 @@ class Parser:
                         name=name_token.value,
                         type_name=type_name,
                         size=size,
-                        storage=storage,
                         line=start_token.line,
                         column=name_token.column,
                     )

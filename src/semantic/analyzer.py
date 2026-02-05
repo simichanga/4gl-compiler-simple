@@ -650,24 +650,19 @@ class SemanticAnalyzer:
         if node_type == "Variable":
             sym = self._symbols.lookup(node.name)
             if not sym:
-                self._error(
-                    SemanticErrorKind.UNDEFINED_VARIABLE,
-                    f"Undefined variable '{node.name}'",
-                    node,
-                    node.name
-                )
+                # Missing variable on the left-hand side of an assignment
+                # should be reported as a warning (non-fatal) so that
+                # caller-side tooling/CLI can decide whether to fail.
+                self._warn(f"Undefined variable '{node.name}'")
                 return None
             return sym.declared_type
         
         elif node_type == "ArrayAccess":
             sym = self._symbols.lookup(node.array_name)
             if not sym:
-                self._error(
-                    SemanticErrorKind.UNDEFINED_VARIABLE,
-                    f"Undefined array '{node.array_name}'",
-                    node,
-                    node.array_name
-                )
+                # Missing array reference on the left-hand side should be
+                # a warning to match historical CLI semantics.
+                self._warn(f"Undefined array '{node.array_name}'")
                 return None
             
             if not isinstance(sym, VariableSymbol) or not sym.is_array:

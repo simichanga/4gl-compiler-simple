@@ -39,8 +39,7 @@ class Lexer:
         "OR": TokenType.OR,
         "NOT": TokenType.NOT,
         "RECORD": TokenType.RECORD,
-        "STATIC": TokenType.STATIC,
-        "DYNAMIC": TokenType.DYNAMIC,
+        # STORAGE keywords removed; storage inferred from DEFINE location
     }
 
     def __init__(self, source: str) -> None:
