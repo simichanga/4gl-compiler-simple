@@ -7,7 +7,7 @@ from src.logging_config import get_logger
 
 logger = get_logger(__name__)
 
-from .tokens import Token, TokenType
+from src.lexer.tokens import Token, TokenType
 
 
 class Lexer:
