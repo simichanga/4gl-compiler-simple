@@ -7,7 +7,7 @@ from src.logging_config import get_logger
 
 logger = get_logger(__name__)
 
-from .tokens import Token, TokenType
+from src.lexer.tokens import Token, TokenType
 
 
 class Lexer:
@@ -22,6 +22,8 @@ class Lexer:
         "SMALLINT": TokenType.SMALLINT,
         "FLOAT": TokenType.FLOAT_KW,
         "DATE": TokenType.DATE,
+        "ARRAY": TokenType.ARRAY,
+        "OF": TokenType.OF,
         "IF": TokenType.IF,
         "THEN": TokenType.THEN,
         "ELSE": TokenType.ELSE,
@@ -36,6 +38,7 @@ class Lexer:
         "AND": TokenType.AND,
         "OR": TokenType.OR,
         "NOT": TokenType.NOT,
+        "RECORD": TokenType.RECORD,
     }
 
     def __init__(self, source: str) -> None:
@@ -287,6 +290,15 @@ class Lexer:
                 self.advance()
             elif current == ",":
                 self.tokens.append(Token(TokenType.COMMA, ",", start_line, start_col))
+                self.advance()
+            elif current == ".":
+                self.tokens.append(Token(TokenType.DOT, ".", start_line, start_col))
+                self.advance()
+            elif current == "[":
+                self.tokens.append(Token(TokenType.LBRACKET, "[", start_line, start_col))
+                self.advance()
+            elif current == "]":
+                self.tokens.append(Token(TokenType.RBRACKET, "]", start_line, start_col))
                 self.advance()
             else:
                     msg = f"Unexpected character '{current}' at {start_line}:{start_col}"

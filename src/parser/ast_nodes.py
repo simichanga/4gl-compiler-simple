@@ -25,6 +25,24 @@ class VariableDecl(Definition):
     name: str = ""
     type_name: str = ""
     size: Optional[int] = None
+    # Array metadata
+    is_array: bool = False
+    lower_bound: Optional[int] = None
+    upper_bound: Optional[int] = None
+
+
+@dataclass
+class RecordDef(Definition):
+    """AST node for a RECORD definition.
+
+    Example:
+        RECORD MyRec
+          field1 CHAR(10)
+          field2 INTEGER
+        END RECORD
+    """
+    name: str = ""
+    fields: List[VariableDecl] = field(default_factory=list)
 
 @dataclass
 class FunctionDef(Definition):
@@ -45,7 +63,8 @@ class Statement(ASTNode):
 
 @dataclass
 class LetStatement(Statement):
-    variable: str = ""
+    # `variable` may be a simple name or a compound l-value (FieldAccess)
+    variable: any = ""
     expression: 'Expression' = None
 
 @dataclass
@@ -102,6 +121,20 @@ class Literal(Expression):
 @dataclass
 class Variable(Expression):
     name: str = ""
+
+
+@dataclass
+class FieldAccess(Expression):
+    """Represents `base.field` access expressions."""
+    base: Expression = None
+    field: str = ""
+
+
+@dataclass
+class ArrayAccess(Expression):
+    """Represents `base[index]` access expressions."""
+    base: Expression = None
+    index: Expression = None
 
 @dataclass
 class FunctionCall(Expression):

@@ -12,13 +12,13 @@ It handles:
 """
 from typing import List, Optional
 
-from lexer.tokens import Token, TokenType
-from parser.ast_nodes import (BinaryOp, CallStatement, Definition,
+from src.lexer.tokens import Token, TokenType
+from src.parser.ast_nodes import (BinaryOp, CallStatement, Definition,
                                   DisplayStatement, Expression, ForStatement,
                                   FunctionCall, FunctionDef, IfStatement,
                                   LetStatement, Literal, MainBlock, Program,
                                   ReturnStatement, Statement, UnaryOp,
-                                  Variable, VariableDecl, WhileStatement)
+                                  Variable, VariableDecl, WhileStatement, RecordDef)
 from src.diagnostics import Diagnostic
 from src.logging_config import get_logger
 
@@ -105,7 +105,11 @@ class Parser:
     # ========== Top Level Parsing ==========
 
     def parse(self) -> Program:
-        """Parse the entire program."""
+        """Parse the entire program.
+
+        Allow flexible ordering so `MAIN` may appear before or after
+        function definitions (supports forward-declared calls).
+        """
         definitions: List[Definition] = []
         main_block: Optional[MainBlock] = None
 
@@ -113,24 +117,34 @@ class Parser:
         while self.match(TokenType.NEWLINE):
             self.advance()
 
-        # Parse definitions (functions and global variables)
-        while not self.match(TokenType.MAIN, TokenType.EOF):
-            # Skip interstitial newlines between top-level definitions
-            while self.match(TokenType.NEWLINE):
+        # Parse everything until EOF. MAIN may appear anywhere.
+        while not self.match(TokenType.EOF):
+            # Skip blank lines
+            if self.match(TokenType.NEWLINE):
                 self.advance()
+                continue
+
             if self.match(TokenType.FUNCTION):
                 definitions.append(self.parse_function_def())
-            elif self.match(TokenType.DEFINE):
-                # Global variable(s) - treat as function-level for now
-                decls = self.parse_variable_decl()
-                # parse_variable_decl now returns a list of VariableDecl
-                definitions.extend(decls)
-            else:
-                raise self.error(f"Unexpected token {self.current_token.type.name}")
+                continue
 
-        # Parse MAIN block if present
-        if self.match(TokenType.MAIN):
-            main_block = self.parse_main_block()
+            if self.match(TokenType.DEFINE):
+                decls = self.parse_variable_decl()
+                definitions.extend(decls)
+                continue
+
+            if self.match(TokenType.RECORD):
+                definitions.append(self.parse_record_def())
+                continue
+
+            if self.match(TokenType.MAIN):
+                if main_block is not None:
+                    raise self.error("Multiple MAIN blocks not allowed")
+                main_block = self.parse_main_block()
+                continue
+
+            # Unknown top-level token
+            raise self.error(f"Unexpected token {self.current_token.type.name}")
 
         return Program(definitions=definitions, main=main_block, line=1, column=1)
 
@@ -264,6 +278,48 @@ class Parser:
 
         raise self.error("Expected parameter name or type")
 
+    def parse_record_def(self) -> RecordDef:
+        """Parse RECORD Name ... END RECORD
+
+        Fields are specified as lines with `identifier type` pairs, one per line.
+        """
+        start_token = self.expect(TokenType.RECORD)
+
+        name_token = self.expect(TokenType.IDENTIFIER)
+        record_name = name_token.value
+
+        fields: List[VariableDecl] = []
+
+        # Fields until END RECORD
+        while not self.match(TokenType.END, TokenType.EOF):
+            # Skip blank lines
+            if self.match(TokenType.NEWLINE):
+                self.advance()
+                continue
+
+            # Expect field name
+            field_name_token = self.expect(TokenType.IDENTIFIER)
+            # Field type (reuse parse_type)
+            type_name, size = self.parse_type()
+
+            fields.append(
+                VariableDecl(
+                    name=field_name_token.value,
+                    type_name=type_name,
+                    size=size,
+                    line=field_name_token.line,
+                    column=field_name_token.column,
+                )
+            )
+
+        # Consume END and RECORD
+        self.expect(TokenType.END)
+        # Some sources may write END RECORD or ENDRECORD; parser expects RECORD token
+        if self.match(TokenType.RECORD):
+            self.advance()
+
+        return RecordDef(name=record_name, fields=fields, line=start_token.line, column=start_token.column)
+
     def parse_variable_decl(self) -> List[VariableDecl]:
         """Parse DEFINE variable_name type[(size)][, var2 type2, ...].
 
@@ -275,17 +331,43 @@ class Parser:
         while True:
             name_token = self.expect(TokenType.IDENTIFIER)
 
-            type_name, size = self.parse_type()
+            # Support array syntax: ARRAY [n] OF type
+            if self.match(TokenType.ARRAY):
+                self.advance()
+                # Expect [ integer ]
+                self.expect(TokenType.LBRACKET)
+                size_token = self.expect(TokenType.INTEGER)
+                length = int(size_token.value)
+                self.expect(TokenType.RBRACKET)
+                # Expect OF
+                self.expect(TokenType.OF)
+                # Element type
+                elem_type, elem_size = self.parse_type()
 
-            decls.append(
-                VariableDecl(
-                    name=name_token.value,
-                    type_name=type_name,
-                    size=size,
-                    line=start_token.line,
-                    column=name_token.column,
+                decls.append(
+                    VariableDecl(
+                        name=name_token.value,
+                        type_name=elem_type,
+                        size=elem_size,
+                        is_array=True,
+                        lower_bound=1,
+                        upper_bound=length,
+                        line=start_token.line,
+                        column=name_token.column,
+                    )
                 )
-            )
+            else:
+                type_name, size = self.parse_type()
+
+                decls.append(
+                    VariableDecl(
+                        name=name_token.value,
+                        type_name=type_name,
+                        size=size,
+                        line=start_token.line,
+                        column=name_token.column,
+                    )
+                )
 
             # If there's a comma, consume it and continue parsing more declarations
             if self.match(TokenType.COMMA):
@@ -321,6 +403,10 @@ class Parser:
                 size_token = self.expect(TokenType.INTEGER)
                 size = size_token.value
                 self.expect(TokenType.RPAREN)
+        elif self.match(TokenType.IDENTIFIER):
+            # User-defined type name (e.g., a RECORD type)
+            id_token = self.expect(TokenType.IDENTIFIER)
+            type_name = id_token.value
         else:
             msg = f"Expected type, got {self.current_token.type.name}"
             raise self.error(msg)
@@ -356,12 +442,20 @@ class Parser:
     def parse_let_statement(self) -> LetStatement:
         """Parse LET variable = expression."""
         start_token = self.expect(TokenType.LET)
-        var_token = self.expect(TokenType.IDENTIFIER)
+
+        # Parse LHS as a primary expression but only accept Variable or FieldAccess
+        lhs = self.parse_primary_expression()
+        # Expect assignment after LHS
         self.expect(TokenType.ASSIGN)
         expr = self.parse_expression()
 
+        # Validate LHS is a Variable or FieldAccess
+        from src.parser.ast_nodes import Variable, FieldAccess, ArrayAccess
+        if not isinstance(lhs, (Variable, FieldAccess, ArrayAccess)):
+            raise self.error("Invalid left-hand side for assignment")
+
         return LetStatement(
-            variable=var_token.value,
+            variable=lhs,
             expression=expr,
             line=start_token.line,
             column=start_token.column,
@@ -684,8 +778,26 @@ class Parser:
                     column=token.column,
                 )
 
-            # Variable
-            return Variable(name=token.value, line=token.line, column=token.column)
+            # Variable (possibly followed by dotted field accesses and/or array indexing)
+            expr: Expression = Variable(name=token.value, line=token.line, column=token.column)
+
+            # Handle suffixes: field access (.) or array index ([index]) repeatedly
+            from src.parser.ast_nodes import FieldAccess, ArrayAccess
+            while True:
+                if self.match(TokenType.DOT):
+                    self.advance()
+                    field_tok = self.expect(TokenType.IDENTIFIER)
+                    expr = FieldAccess(base=expr, field=field_tok.value, line=field_tok.line, column=field_tok.column)
+                    continue
+                if self.match(TokenType.LBRACKET):
+                    self.advance()
+                    idx_expr = self.parse_expression()
+                    self.expect(TokenType.RBRACKET)
+                    expr = ArrayAccess(base=expr, index=idx_expr, line=token.line, column=token.column)
+                    continue
+                break
+
+            return expr
 
         # Parenthesized expression
         if self.match(TokenType.LPAREN):
