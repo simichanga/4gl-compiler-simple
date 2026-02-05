@@ -253,8 +253,14 @@ class CodeGenerator:
         from src.parser.ast_nodes import VariableDecl
         for definition in program.definitions:
             if isinstance(definition, VariableDecl):
-                # Create a global variable with the appropriate LLVM type
-                llvm_type = self._get_llvm_type(definition.type_name, definition.size)
+                # Handle array globals specially
+                if getattr(definition, 'is_array', False):
+                    elem_ty = self._get_llvm_type(definition.type_name, definition.size)
+                    length = int(definition.upper_bound - definition.lower_bound + 1)
+                    llvm_type = ir.ArrayType(elem_ty, length)
+                else:
+                    llvm_type = self._get_llvm_type(definition.type_name, definition.size)
+
                 gv = ir.GlobalVariable(self.module, llvm_type, definition.name)
                 # Try to initialize with a zero-initializer via the type mapper
                 try:
@@ -265,7 +271,7 @@ class CodeGenerator:
                         if isinstance(llvm_type, ir.IntType):
                             init_val = ir.Constant(llvm_type, 0)
                         elif getattr(llvm_type, '__class__', None).__name__ == 'ArrayType':
-                            size = int(definition.size) if definition.size is not None else 0
+                            size = int(definition.upper_bound - definition.lower_bound + 1)
                             init_val = ir.Constant(llvm_type, bytearray(b'\x00' * size))
                         else:
                             init_val = ir.Constant(llvm_type, None)
@@ -278,8 +284,11 @@ class CodeGenerator:
                     # Some composite types may not accept the initializer; ignore
                     pass
 
-                # Register global in symbol table for later lookup
-                self._declare_global(definition.name, gv, definition.type_name, definition.size)
+                # Register global in symbol table for later lookup. For arrays store the length in size
+                declared_size = None
+                if getattr(definition, 'is_array', False):
+                    declared_size = int(definition.upper_bound - definition.lower_bound + 1)
+                self._declare_global(definition.name, gv, definition.type_name, declared_size)
 
         # Generate all function definitions next
         for definition in program.definitions:
@@ -337,6 +346,75 @@ class CodeGenerator:
             try:
                 gep = self.builder.gep(base_ptr, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), idx)])
                 return gep, ('FIELD', None)
+            except Exception:
+                return None, None
+
+        # Array access: compute GEP with index-1 and optional bounds check
+        from src.parser.ast_nodes import ArrayAccess
+        if isinstance(expr, ArrayAccess):
+            base_ptr, base_info = self._get_lvalue_ptr(expr.base)
+            if base_ptr is None:
+                return None, None
+
+            # base_info may contain (type_name, size) where size is array length
+            if base_info is None:
+                return None, None
+            _, arr_size = base_info
+            if arr_size is None:
+                return None, None
+
+            # Generate index value
+            idx_val = self._generate_expression(expr.index)
+            # Ensure i32
+            if getattr(idx_val, 'type', None) != ir.IntType(32):
+                try:
+                    idx_val = self.builder.zext(idx_val, ir.IntType(32))
+                except Exception:
+                    idx_val = self.builder.trunc(idx_val, ir.IntType(32))
+
+            # Bounds check: if idx < 1 or idx > arr_size -> call exit after printing message
+            # Make sure exit is declared
+            try:
+                exit_fn = self.module.get_global('exit')
+            except KeyError:
+                exit_type = ir.FunctionType(ir.VoidType(), [ir.IntType(32)])
+                exit_fn = ir.Function(self.module, exit_type, 'exit')
+
+            # Build blocks
+            ok_block = self.builder.append_basic_block('array_ok')
+            err_block = self.builder.append_basic_block('array_err')
+            # cond_low = idx_val < 1
+            cond_low = self.builder.icmp_signed('<', idx_val, ir.Constant(ir.IntType(32), 1))
+            cond_high = self.builder.icmp_signed('>', idx_val, ir.Constant(ir.IntType(32), int(arr_size)))
+            cond_any = self.builder.or_(cond_low, cond_high)
+            self._safe_cbranch(cond_any, err_block, ok_block)
+
+            # err block
+            self.builder.position_at_end(err_block)
+            msg = "Array index out of bounds\n"
+            const_msg = ir.Constant(ir.ArrayType(ir.IntType(8), len(msg) + 1), bytearray(msg.encode('utf-8') + b'\x00'))
+            gname = f"fmt_ab_{abs(hash(msg))}"
+            try:
+                gm = self.module.get_global(gname)
+            except KeyError:
+                gm = ir.GlobalVariable(self.module, const_msg.type, name=gname)
+                gm.linkage = 'internal'
+                gm.global_constant = True
+                gm.initializer = const_msg
+            ptr = self.builder.bitcast(gm, ir.PointerType(ir.IntType(8)))
+            self.builder.call(self.display_str, [ptr])
+            self.builder.call(exit_fn, [ir.Constant(ir.IntType(32), 1)])
+            # unreachable following exit
+            self.builder.unreachable()
+
+            # ok block
+            self.builder.position_at_end(ok_block)
+
+            # zero-based index
+            zero_idx = self.builder.sub(idx_val, ir.Constant(ir.IntType(32), 1))
+            try:
+                gep = self.builder.gep(base_ptr, [ir.Constant(ir.IntType(32), 0), zero_idx])
+                return gep, ('ARRAY_ELEM', None)
             except Exception:
                 return None, None
 
@@ -528,7 +606,19 @@ class CodeGenerator:
 
         if var_ptr is None:
             # Create a global variable (fallback) and record diagnostic
-            name = stmt.variable if isinstance(stmt.variable, str) else getattr(stmt.variable, 'field', 'unknown')
+            # Try to derive a reasonable name from the LHS expression
+            name = None
+            if isinstance(stmt.variable, str):
+                name = stmt.variable
+            else:
+                # Try common attributes
+                name = getattr(stmt.variable, 'name', None)
+                if name is None:
+                    name = getattr(stmt.variable, 'field', None)
+                if name is None and hasattr(stmt.variable, 'base') and hasattr(stmt.variable.base, 'name'):
+                    name = stmt.variable.base.name
+                if name is None:
+                    name = 'unknown'
             msg = f"Implicit global created for assignment to: {name}"
             if not any(d.message == msg for d in self.diagnostics):
                 diag = Diagnostic('WARNING', msg, metadata={"event": "implicit_global_created", "variable": name})
@@ -840,12 +930,18 @@ class CodeGenerator:
         elif isinstance(expr, Variable):
             return self._generate_variable_access(expr)
         # FieldAccess: compute pointer and load the value
-        from src.parser.ast_nodes import FieldAccess
+        from src.parser.ast_nodes import FieldAccess, ArrayAccess
         if isinstance(expr, FieldAccess):
             ptr, info = self._get_lvalue_ptr(expr)
             if ptr is None:
                 return ir.Constant(ir.IntType(32), 0)
-            # Load and return the pointee
+            return self.builder.load(ptr)
+
+        # Array access: compute pointer and load element
+        if isinstance(expr, ArrayAccess):
+            ptr, info = self._get_lvalue_ptr(expr)
+            if ptr is None:
+                return ir.Constant(ir.IntType(32), 0)
             return self.builder.load(ptr)
         elif isinstance(expr, FunctionCall):
             return self._generate_function_call(expr.name, expr.arguments)
@@ -991,10 +1087,22 @@ class CodeGenerator:
     
     def _allocate_variable(self, var_decl: VariableDecl) -> ir.Value:
         """Allocate memory for a variable."""
-        
-        llvm_type = self._get_llvm_type(var_decl.type_name, var_decl.size)
+        # Handle array declarations on VariableDecl objects
+        if getattr(var_decl, 'is_array', False):
+            elem_llvm = self._get_llvm_type(var_decl.type_name, var_decl.size)
+            length = int(var_decl.upper_bound - var_decl.lower_bound + 1)
+            llvm_type = ir.ArrayType(elem_llvm, length)
+        else:
+            llvm_type = self._get_llvm_type(var_decl.type_name, var_decl.size)
+
         ptr = self.builder.alloca(llvm_type, name=var_decl.name)
-        self._declare_local(var_decl.name, ptr, var_decl.type_name, var_decl.size)
+        # For arrays, record declared length as the size for lookups
+        declared_size = None
+        if getattr(var_decl, 'is_array', False):
+            declared_size = int(var_decl.upper_bound - var_decl.lower_bound + 1)
+        else:
+            declared_size = var_decl.size
+        self._declare_local(var_decl.name, ptr, var_decl.type_name, declared_size)
         
         # Initialize with default value
         try:
@@ -1004,7 +1112,11 @@ class CodeGenerator:
 
         if is_array:
             # initialize array with null bytes; var_decl.size may be string
-            size = int(var_decl.size) if isinstance(var_decl.size, str) else var_decl.size
+            # For declared arrays, var_decl.size may be None; try upper_bound
+            if getattr(var_decl, 'is_array', False):
+                size = int(var_decl.upper_bound - var_decl.lower_bound + 1)
+            else:
+                size = int(var_decl.size) if isinstance(var_decl.size, str) else var_decl.size
             init_val = ir.Constant(llvm_type, bytearray(b'\x00' * size))
         elif getattr(llvm_type, '__class__', None).__name__ == 'LiteralStructType':
             # Initialize struct with zero initializer using the type mapper helper

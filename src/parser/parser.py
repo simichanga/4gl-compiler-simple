@@ -319,17 +319,43 @@ class Parser:
         while True:
             name_token = self.expect(TokenType.IDENTIFIER)
 
-            type_name, size = self.parse_type()
+            # Support array syntax: ARRAY [n] OF type
+            if self.match(TokenType.ARRAY):
+                self.advance()
+                # Expect [ integer ]
+                self.expect(TokenType.LBRACKET)
+                size_token = self.expect(TokenType.INTEGER)
+                length = int(size_token.value)
+                self.expect(TokenType.RBRACKET)
+                # Expect OF
+                self.expect(TokenType.OF)
+                # Element type
+                elem_type, elem_size = self.parse_type()
 
-            decls.append(
-                VariableDecl(
-                    name=name_token.value,
-                    type_name=type_name,
-                    size=size,
-                    line=start_token.line,
-                    column=name_token.column,
+                decls.append(
+                    VariableDecl(
+                        name=name_token.value,
+                        type_name=elem_type,
+                        size=elem_size,
+                        is_array=True,
+                        lower_bound=1,
+                        upper_bound=length,
+                        line=start_token.line,
+                        column=name_token.column,
+                    )
                 )
-            )
+            else:
+                type_name, size = self.parse_type()
+
+                decls.append(
+                    VariableDecl(
+                        name=name_token.value,
+                        type_name=type_name,
+                        size=size,
+                        line=start_token.line,
+                        column=name_token.column,
+                    )
+                )
 
             # If there's a comma, consume it and continue parsing more declarations
             if self.match(TokenType.COMMA):
@@ -412,8 +438,8 @@ class Parser:
         expr = self.parse_expression()
 
         # Validate LHS is a Variable or FieldAccess
-        from src.parser.ast_nodes import Variable, FieldAccess
-        if not isinstance(lhs, (Variable, FieldAccess)):
+        from src.parser.ast_nodes import Variable, FieldAccess, ArrayAccess
+        if not isinstance(lhs, (Variable, FieldAccess, ArrayAccess)):
             raise self.error("Invalid left-hand side for assignment")
 
         return LetStatement(
@@ -740,15 +766,24 @@ class Parser:
                     column=token.column,
                 )
 
-            # Variable (possibly followed by dotted field accesses)
+            # Variable (possibly followed by dotted field accesses and/or array indexing)
             expr: Expression = Variable(name=token.value, line=token.line, column=token.column)
 
-            # Handle dotted field accesses (e.g., a.b.c)
-            while self.match(TokenType.DOT):
-                self.advance()
-                field_tok = self.expect(TokenType.IDENTIFIER)
-                from src.parser.ast_nodes import FieldAccess
-                expr = FieldAccess(base=expr, field=field_tok.value, line=field_tok.line, column=field_tok.column)
+            # Handle suffixes: field access (.) or array index ([index]) repeatedly
+            from src.parser.ast_nodes import FieldAccess, ArrayAccess
+            while True:
+                if self.match(TokenType.DOT):
+                    self.advance()
+                    field_tok = self.expect(TokenType.IDENTIFIER)
+                    expr = FieldAccess(base=expr, field=field_tok.value, line=field_tok.line, column=field_tok.column)
+                    continue
+                if self.match(TokenType.LBRACKET):
+                    self.advance()
+                    idx_expr = self.parse_expression()
+                    self.expect(TokenType.RBRACKET)
+                    expr = ArrayAccess(base=expr, index=idx_expr, line=token.line, column=token.column)
+                    continue
+                break
 
             return expr
 

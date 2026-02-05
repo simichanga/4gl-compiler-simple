@@ -25,6 +25,10 @@ class VariableDecl(Definition):
     name: str = ""
     type_name: str = ""
     size: Optional[int] = None
+    # Array metadata
+    is_array: bool = False
+    lower_bound: Optional[int] = None
+    upper_bound: Optional[int] = None
 
 
 @dataclass
@@ -124,6 +128,13 @@ class FieldAccess(Expression):
     """Represents `base.field` access expressions."""
     base: Expression = None
     field: str = ""
+
+
+@dataclass
+class ArrayAccess(Expression):
+    """Represents `base[index]` access expressions."""
+    base: Expression = None
+    index: Expression = None
 
 @dataclass
 class FunctionCall(Expression):

@@ -22,6 +22,8 @@ class Lexer:
         "SMALLINT": TokenType.SMALLINT,
         "FLOAT": TokenType.FLOAT_KW,
         "DATE": TokenType.DATE,
+        "ARRAY": TokenType.ARRAY,
+        "OF": TokenType.OF,
         "IF": TokenType.IF,
         "THEN": TokenType.THEN,
         "ELSE": TokenType.ELSE,
@@ -291,6 +293,12 @@ class Lexer:
                 self.advance()
             elif current == ".":
                 self.tokens.append(Token(TokenType.DOT, ".", start_line, start_col))
+                self.advance()
+            elif current == "[":
+                self.tokens.append(Token(TokenType.LBRACKET, "[", start_line, start_col))
+                self.advance()
+            elif current == "]":
+                self.tokens.append(Token(TokenType.RBRACKET, "]", start_line, start_col))
                 self.advance()
             else:
                     msg = f"Unexpected character '{current}' at {start_line}:{start_col}"
