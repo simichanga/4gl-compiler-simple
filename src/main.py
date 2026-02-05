@@ -28,11 +28,12 @@ _PROJECT_ROOT = os.path.dirname(_SRC_DIR)
 sys.path.insert(0, _SRC_DIR)
 sys.path.insert(0, _PROJECT_ROOT)
 
-from lexer.lexer import Lexer
-from lexer.tokens import Token, TokenType
-from parser.parser import Parser
-from parser.ast_nodes import Program, ASTNode
+from src.lexer.lexer import Lexer
+from src.lexer.tokens import Token, TokenType
+from src.parser.parser import Parser
+from src.parser.ast_nodes import Program, ASTNode
 from codegen.codegen import CodeGenerator, CompilationEngine
+from src.semantic.analyzer import SemanticAnalyzer
 
 class JSONEncoder(json.JSONEncoder):
     """Custom JSON encoder for AST nodes and tokens."""
@@ -98,6 +99,31 @@ class Compiler:
             
             # Phase 2: Syntax Analysis
             result['ast'] = self.syntax_analysis(result['tokens'])
+
+            # Phase 3: Semantic Analysis
+            try:
+                analyzer = SemanticAnalyzer()
+                analysis = analyzer.analyze(result['ast'])
+                # Convert semantic errors to result errors
+                for err in analysis.errors or []:
+                    result['errors'].append(str(err))
+
+                # If there are semantic errors, compilation fails
+                if analysis.has_errors:
+                    result['success'] = False
+                    return result
+
+                # Treat unknown-type warnings as fatal for top-level defines
+                for w in analysis.warnings or []:
+                    if isinstance(w, str) and w.startswith("Unknown type"):
+                        result['errors'].append(f"Compilation error: {w}")
+                        result['success'] = False
+                        return result
+
+            except Exception as e:
+                result['errors'].append(f"Compilation error: {e}")
+                result['success'] = False
+                return result
 
             # Attach any diagnostics from previous runs (likely empty unless compile_to_ir was used)
             result['diagnostics'] = getattr(self, 'last_diagnostics_structured', [])

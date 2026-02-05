@@ -17,11 +17,13 @@ class TokenType(Enum):
     MAIN = auto()
     END = auto()
     DEFINE = auto()
+    ARRAY = auto()
     INTEGER_KW = auto()
     CHAR_KW = auto()
     SMALLINT = auto()
     FLOAT_KW = auto()
     DATE = auto()
+    OF = auto()
     IF = auto()
     THEN = auto()
     ELSE = auto()
@@ -33,6 +35,7 @@ class TokenType(Enum):
     DISPLAY = auto()
     LET = auto()
     CALL = auto()
+    RECORD = auto()
 
     # Operators
     PLUS = auto()
@@ -54,6 +57,9 @@ class TokenType(Enum):
     LPAREN = auto()
     RPAREN = auto()
     COMMA = auto()
+    LBRACKET = auto()
+    RBRACKET = auto()
+    DOT = auto()
     NEWLINE = auto()
 
     # Special
