@@ -368,31 +368,19 @@ class SemanticAnalyzer:
     ) -> Type:
         """Resolve a type name to a Type object."""
         upper_name = type_name.upper()
-        
-        # Handle size as string (from AST) or int
-        if size is not None and not isinstance(size, int):
+
+        # Allow size to be an int or a (precision,scale) tuple; leave tuples as-is
+        if size is not None and not isinstance(size, (int, tuple)):
             try:
                 size = int(size)
             except (ValueError, TypeError):
                 size = None
-        
-        if upper_name == "CHAR":
-            return self._types.char(size or 1)
-        elif upper_name in ("INT", "INTEGER"):
-            return self._types.integer
-        elif upper_name == "SMALLINT":
-            return self._types.smallint
-        elif upper_name in ("FLOAT", "REAL", "DOUBLE"):
-            return self._types.float
-        elif upper_name == "DATE":
-            return self._types.date
-        elif upper_name == "STRING":
-            return self._types.string
-        else:
-            # Check for user-defined types
-            if self._types.has_type(upper_name):
-                return self._types.lookup(upper_name)
-            # Default to INTEGER for unknown types
+
+        # Prefer registry resolution which handles built-in and user-defined types
+        try:
+            return self._types.from_name(upper_name, size)
+        except Exception:
+            # Unknown type -> warn and default to INTEGER
             self._warn(f"Unknown type '{type_name}', defaulting to INTEGER")
             return self._types.integer
     
@@ -1010,9 +998,23 @@ class SemanticAnalyzer:
             
             # Arithmetic: promote to wider type
             if left_type and right_type:
-                if left_type.kind == TypeKind.FLOAT or right_type.kind == TypeKind.FLOAT:
-                    return self._types.float
-            
+                # If both are numeric, pick the wider/promotable type using coercion rules
+                try:
+                    if left_type.is_numeric() and right_type.is_numeric():
+                        # If left can coerce to right, choose right; if right can coerce to left, choose left
+                        if left_type.can_coerce_to(right_type):
+                            return right_type
+                        if right_type.can_coerce_to(left_type):
+                            return left_type
+                        # Fallback: prefer float-like or decimal
+                        if left_type.kind == TypeKind.FLOAT or right_type.kind == TypeKind.FLOAT:
+                            return self._types.float
+                        if left_type.kind == TypeKind.DECIMAL or right_type.kind == TypeKind.DECIMAL:
+                            # Prefer decimal when present
+                            return left_type if left_type.kind == TypeKind.DECIMAL else right_type
+                except Exception:
+                    pass
+
             return left_type or right_type or self._types.integer
         
         elif expr_type == "UnaryOp":

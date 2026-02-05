@@ -17,6 +17,7 @@ from src.types.primitives import (
     DateType,
     StringType,
 )
+from src.types.primitives import SmallFloatType, DecimalType, MoneyType
 
 
 class TypeRegistry:
@@ -35,6 +36,7 @@ class TypeRegistry:
         self._integer = IntegerType()
         self._smallint = SmallIntType()
         self._float = FloatType()
+        self._smallfloat = SmallFloatType()
         self._date = DateType()
         self._string = StringType()
 
@@ -60,6 +62,10 @@ class TypeRegistry:
     @property
     def float(self) -> FloatType:
         return self._float
+
+    @property
+    def smallfloat(self) -> SmallFloatType:
+        return self._smallfloat
 
     @property
     def date(self) -> DateType:
@@ -104,6 +110,25 @@ class TypeRegistry:
             return self._smallint
         if upper_name == "FLOAT":
             return self._float
+        if upper_name == "SMALLFLOAT" or upper_name == "REAL":
+            return self._smallfloat
+        if upper_name in ("DEC", "DECIMAL", "NUMERIC"):
+            # size parameter may be precision or precision,scale tuple encoded as int pairs
+            # The parser currently passes a single int for size for CHAR; for decimal we expect
+            # a tuple encoded as (precision<<32)|scale when provided. If size is None, use default 16,0
+            if isinstance(size, tuple):
+                p, s = size
+            else:
+                p, s = (16, 0) if size is None else (int(size), 0)
+            return DecimalType(p, s)
+        if upper_name == "MONEY":
+            if isinstance(size, tuple):
+                p, s = size
+            else:
+                # MONEY(p) or MONEY defaults to 16,2
+                p = int(size) if size is not None else 16
+                s = 2
+            return MoneyType(p, s)
         if upper_name == "DATE":
             return self._date
         if upper_name == "STRING":

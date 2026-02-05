@@ -17,6 +17,9 @@ class TypeKind(Enum):
     INTEGER = auto()
     SMALLINT = auto()
     FLOAT = auto()
+    SMALLFLOAT = auto()
+    DECIMAL = auto()
+    MONEY = auto()
     CHAR = auto()
     DATE = auto()
     STRING = auto()  # Dynamic string (pointer)
@@ -83,7 +86,13 @@ class Type(ABC):
 
     def is_numeric(self) -> bool:
         """Return True if this type supports arithmetic operations."""
-        return self.kind in (TypeKind.INTEGER, TypeKind.SMALLINT, TypeKind.FLOAT)
+        return self.kind in (
+            TypeKind.INTEGER,
+            TypeKind.SMALLINT,
+            TypeKind.FLOAT,
+            TypeKind.SMALLFLOAT,
+            TypeKind.DECIMAL,
+        )
 
     def is_integral(self) -> bool:
         """Return True if this is an integer type."""
@@ -108,7 +117,13 @@ class Type(ABC):
             return True
         # Numeric widening: SMALLINT -> INTEGER -> FLOAT
         if self.is_numeric() and target.is_numeric():
-            order = [TypeKind.SMALLINT, TypeKind.INTEGER, TypeKind.FLOAT]
+            order = [
+                TypeKind.SMALLINT,
+                TypeKind.INTEGER,
+                TypeKind.DECIMAL,
+                TypeKind.SMALLFLOAT,
+                TypeKind.FLOAT,
+            ]
             try:
                 return order.index(self.kind) <= order.index(target.kind)
             except ValueError:

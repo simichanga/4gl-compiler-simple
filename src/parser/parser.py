@@ -242,6 +242,13 @@ class Parser:
             TokenType.INTEGER_KW,
             TokenType.SMALLINT,
             TokenType.FLOAT_KW,
+            TokenType.DOUBLE,
+            TokenType.REAL,
+            TokenType.SMALLFLOAT,
+            TokenType.DECIMAL,
+            TokenType.DEC,
+            TokenType.NUMERIC,
+            TokenType.MONEY,
             TokenType.DATE,
             TokenType.CHAR_KW,
         )
@@ -392,6 +399,51 @@ class Parser:
         elif self.match(TokenType.FLOAT_KW):
             type_name = "FLOAT"
             self.advance()
+        elif self.match(TokenType.DOUBLE):
+            # DOUBLE PRECISION maps to FLOAT
+            self.advance()
+            if self.match(TokenType.PRECISION):
+                self.advance()
+            type_name = "FLOAT"
+        elif self.match(TokenType.REAL) or self.match(TokenType.SMALLFLOAT):
+            type_name = "SMALLFLOAT"
+            self.advance()
+        elif self.match(TokenType.DECIMAL) or self.match(TokenType.DEC) or self.match(TokenType.NUMERIC):
+            # DECIMAL(p,s) or DEC p,s
+            tok = self.current_token
+            # consume the keyword
+            self.advance()
+            if self.match(TokenType.LPAREN):
+                self.advance()
+                p_token = self.expect(TokenType.INTEGER)
+                p = int(p_token.value)
+                s = 0
+                if self.match(TokenType.COMMA):
+                    self.advance()
+                    s_token = self.expect(TokenType.INTEGER)
+                    s = int(s_token.value)
+                self.expect(TokenType.RPAREN)
+                size = (p, s)
+            type_name = "DECIMAL"
+        elif self.match(TokenType.MONEY):
+            # MONEY or MONEY(p) or MONEY(p,s)
+            self.advance()
+            p = None
+            s = None
+            if self.match(TokenType.LPAREN):
+                self.advance()
+                p_token = self.expect(TokenType.INTEGER)
+                p = int(p_token.value)
+                if self.match(TokenType.COMMA):
+                    self.advance()
+                    s_token = self.expect(TokenType.INTEGER)
+                    s = int(s_token.value)
+                self.expect(TokenType.RPAREN)
+            if p is not None:
+                if s is None:
+                    s = 2
+                size = (p, s)
+            type_name = "MONEY"
         elif self.match(TokenType.DATE):
             type_name = "DATE"
             self.advance()

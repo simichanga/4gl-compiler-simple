@@ -155,6 +155,42 @@ class FloatType(Type):
         return "FLOAT"
 
 
+class SmallFloatType(Type):
+    """
+    32-bit floating point type (single precision).
+
+    Corresponds to 4GL SMALLFLOAT / REAL.
+    """
+
+    _instance: Optional["SmallFloatType"] = None
+
+    def __new__(cls) -> "SmallFloatType":
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    @property
+    def kind(self) -> TypeKind:
+        return TypeKind.SMALLFLOAT
+
+    @property
+    def size_bytes(self) -> int:
+        return 4
+
+    @property
+    def alignment(self) -> int:
+        return 4
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, SmallFloatType)
+
+    def __hash__(self) -> int:
+        return hash(TypeKind.SMALLFLOAT)
+
+    def __repr__(self) -> str:
+        return "SMALLFLOAT"
+
+
 class CharType(Type):
     """
     Fixed-size character array type.
@@ -195,6 +231,73 @@ class CharType(Type):
 
     def to_dict(self) -> dict:
         return {"kind": self.kind.name, "size": self._size}
+
+
+class DecimalType(Type):
+    """
+    Fixed-point decimal type with precision and scale.
+
+    Precision is total digits, scale is digits after the decimal point.
+    """
+
+    def __init__(self, precision: int = 16, scale: int = 0):
+        if precision < 1:
+            raise ValueError("Decimal precision must be >= 1")
+        if scale < 0 or scale > precision:
+            raise ValueError("Invalid decimal scale")
+        self._precision = precision
+        self._scale = scale
+
+    @property
+    def kind(self) -> TypeKind:
+        return TypeKind.DECIMAL
+
+    @property
+    def size_bytes(self) -> int:
+        # Conservative storage: use 16 bytes for decimal storage by default
+        return 16
+
+    @property
+    def precision(self) -> int:
+        return self._precision
+
+    @property
+    def scale(self) -> int:
+        return self._scale
+
+    @property
+    def alignment(self) -> int:
+        return 8
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, DecimalType)
+            and self._precision == other._precision
+            and self._scale == other._scale
+        )
+
+    def __hash__(self) -> int:
+        return hash((TypeKind.DECIMAL, self._precision, self._scale))
+
+    def __repr__(self) -> str:
+        return f"DECIMAL({self._precision},{self._scale})"
+
+
+class MoneyType(DecimalType):
+    """
+    Money type - storage identical to Decimal but indicates currency formatting.
+    Defaults to DECIMAL(16,2) when no precision/scale provided.
+    """
+
+    def __init__(self, precision: int = 16, scale: int = 2):
+        super().__init__(precision, scale)
+
+    @property
+    def kind(self) -> TypeKind:
+        return TypeKind.MONEY
+
+    def __repr__(self) -> str:
+        return f"MONEY({self._precision},{self._scale})"
 
 
 class DateType(Type):
