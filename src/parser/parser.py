@@ -12,14 +12,13 @@ It handles:
 """
 from typing import List, Optional
 
-from lexer.tokens import Token, TokenType
-from parser.ast_nodes import (BinaryOp, CallStatement, Definition,
+from src.lexer.tokens import Token, TokenType
+from src.parser.ast_nodes import (BinaryOp, CallStatement, Definition,
                                   DisplayStatement, Expression, ForStatement,
                                   FunctionCall, FunctionDef, IfStatement,
                                   LetStatement, Literal, MainBlock, Program,
                                   ReturnStatement, Statement, UnaryOp,
-                                  Variable, VariableDecl, WhileStatement)
-from parser.ast_nodes import RecordDef
+                                  Variable, VariableDecl, WhileStatement, RecordDef)
 from src.diagnostics import Diagnostic
 from src.logging_config import get_logger
 
@@ -366,6 +365,10 @@ class Parser:
                 size_token = self.expect(TokenType.INTEGER)
                 size = size_token.value
                 self.expect(TokenType.RPAREN)
+        elif self.match(TokenType.IDENTIFIER):
+            # User-defined type name (e.g., a RECORD type)
+            id_token = self.expect(TokenType.IDENTIFIER)
+            type_name = id_token.value
         else:
             msg = f"Expected type, got {self.current_token.type.name}"
             raise self.error(msg)
@@ -401,12 +404,20 @@ class Parser:
     def parse_let_statement(self) -> LetStatement:
         """Parse LET variable = expression."""
         start_token = self.expect(TokenType.LET)
-        var_token = self.expect(TokenType.IDENTIFIER)
+
+        # Parse LHS as a primary expression but only accept Variable or FieldAccess
+        lhs = self.parse_primary_expression()
+        # Expect assignment after LHS
         self.expect(TokenType.ASSIGN)
         expr = self.parse_expression()
 
+        # Validate LHS is a Variable or FieldAccess
+        from src.parser.ast_nodes import Variable, FieldAccess
+        if not isinstance(lhs, (Variable, FieldAccess)):
+            raise self.error("Invalid left-hand side for assignment")
+
         return LetStatement(
-            variable=var_token.value,
+            variable=lhs,
             expression=expr,
             line=start_token.line,
             column=start_token.column,
@@ -729,8 +740,17 @@ class Parser:
                     column=token.column,
                 )
 
-            # Variable
-            return Variable(name=token.value, line=token.line, column=token.column)
+            # Variable (possibly followed by dotted field accesses)
+            expr: Expression = Variable(name=token.value, line=token.line, column=token.column)
+
+            # Handle dotted field accesses (e.g., a.b.c)
+            while self.match(TokenType.DOT):
+                self.advance()
+                field_tok = self.expect(TokenType.IDENTIFIER)
+                from src.parser.ast_nodes import FieldAccess
+                expr = FieldAccess(base=expr, field=field_tok.value, line=field_tok.line, column=field_tok.column)
+
+            return expr
 
         # Parenthesized expression
         if self.match(TokenType.LPAREN):

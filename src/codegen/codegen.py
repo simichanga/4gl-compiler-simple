@@ -19,7 +19,7 @@ from dataclasses import dataclass
 # Import new backend modules
 from src.backend.llvm import LLVMBackend, LLVMTypeMapper, LLVMRuntimeDecls
 
-from parser.ast_nodes import (
+from src.parser.ast_nodes import (
     Program, MainBlock, FunctionDef, VariableDecl, 
     LetStatement, DisplayStatement, IfStatement, WhileStatement,
     ForStatement, ReturnStatement, CallStatement,
@@ -116,6 +116,9 @@ class CodeGenerator:
             'DATE': self._type_mapper.i64,
             'VOID': self._type_mapper.void
         }
+
+        # Map record type name -> ordered list of field names (upper-case)
+        self.record_field_index: Dict[str, List[str]] = {}
         
         # Runtime functions (exposed for direct access)
         self.printf = self._runtime.printf
@@ -231,7 +234,7 @@ class CodeGenerator:
         # First, process record definitions so struct types are available
         # to subsequent code generation (variable allocations, params).
         for definition in program.definitions:
-            from parser.ast_nodes import RecordDef
+            from src.parser.ast_nodes import RecordDef
             if isinstance(definition, RecordDef):
                 # Build LLVM struct type for the record
                 field_types: List[ir.Type] = []
@@ -241,7 +244,42 @@ class CodeGenerator:
 
                 struct_type = ir.LiteralStructType(field_types)
                 # Store in type_map under upper-case name for lookup
-                self.type_map[definition.name.upper()] = struct_type
+                uname = definition.name.upper()
+                self.type_map[uname] = struct_type
+                # Record field name order for GEP indexing (store upper-case for case-insensitive match)
+                self.record_field_index[uname] = [f.name.upper() for f in definition.fields]
+
+        # Emit top-level global variable definitions (DEFINE at module scope)
+        from src.parser.ast_nodes import VariableDecl
+        for definition in program.definitions:
+            if isinstance(definition, VariableDecl):
+                # Create a global variable with the appropriate LLVM type
+                llvm_type = self._get_llvm_type(definition.type_name, definition.size)
+                gv = ir.GlobalVariable(self.module, llvm_type, definition.name)
+                # Try to initialize with a zero-initializer via the type mapper
+                try:
+                    init_val = self._type_mapper.get_zero_initializer(llvm_type)
+                except Exception:
+                    # Fallbacks for common kinds
+                    try:
+                        if isinstance(llvm_type, ir.IntType):
+                            init_val = ir.Constant(llvm_type, 0)
+                        elif getattr(llvm_type, '__class__', None).__name__ == 'ArrayType':
+                            size = int(definition.size) if definition.size is not None else 0
+                            init_val = ir.Constant(llvm_type, bytearray(b'\x00' * size))
+                        else:
+                            init_val = ir.Constant(llvm_type, None)
+                    except Exception:
+                        init_val = ir.Constant(llvm_type, None)
+
+                try:
+                    gv.initializer = init_val
+                except Exception:
+                    # Some composite types may not accept the initializer; ignore
+                    pass
+
+                # Register global in symbol table for later lookup
+                self._declare_global(definition.name, gv, definition.type_name, definition.size)
 
         # Generate all function definitions next
         for definition in program.definitions:
@@ -257,6 +295,52 @@ class CodeGenerator:
             self._implement_runtime_functions()
         
         return self.module
+
+    # --- Helpers for field access and l-values ---
+    def _get_lvalue_ptr(self, expr):
+        """Return an LLVM pointer for a left-hand-side expression (Variable or FieldAccess)."""
+        from src.parser.ast_nodes import Variable, FieldAccess
+
+        # Variable: return its alloca/global pointer from symbol table
+        if isinstance(expr, Variable):
+            ptr, info = self._find_variable(expr.name)
+            return ptr, info
+
+        # Field access: compute GEP from base pointer
+        if isinstance(expr, FieldAccess):
+            # Get base pointer (must be an addressable value)
+            base_ptr, base_info = self._get_lvalue_ptr(expr.base)
+            if base_ptr is None:
+                return None, None
+
+            # Determine the record's element index
+            # base_info may contain type name for the record
+            if base_info is None:
+                return None, None
+            base_type_name, _ = base_info
+            if not base_type_name:
+                return None, None
+            key = base_type_name.upper()
+
+            # Find field list for this record
+            fields = getattr(self, 'record_field_index', {}).get(key)
+            if not fields:
+                return None, None
+            try:
+                # Field names stored upper-case; match case-insensitively
+                idx = fields.index(expr.field.upper())
+            except ValueError:
+                return None, None
+
+            # Compute GEP: first index 0 for struct pointer, then field index
+            # Ensure base_ptr is a pointer to the struct
+            try:
+                gep = self.builder.gep(base_ptr, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), idx)])
+                return gep, ('FIELD', None)
+            except Exception:
+                return None, None
+
+        return None, None
     
     def _generate_main_block(self, main_block: MainBlock) -> None:
         """Generate main function from MAIN block."""
@@ -433,17 +517,21 @@ class CodeGenerator:
     
     def _generate_let_statement(self, stmt: LetStatement) -> None:
         """Generate code for LET statement (variable assignment)."""
-        
         # Evaluate the expression
         value = self._generate_expression(stmt.expression)
-        
-        # Get or create the variable (use symbol-table helper)
-        var_ptr, var_info = self._find_variable(stmt.variable)
+
+        # Determine l-value pointer and info. Support legacy string name
+        if isinstance(stmt.variable, str):
+            var_ptr, var_info = self._find_variable(stmt.variable)
+        else:
+            var_ptr, var_info = self._get_lvalue_ptr(stmt.variable)
+
         if var_ptr is None:
             # Create a global variable (fallback) and record diagnostic
-            msg = f"Implicit global created for assignment to: {stmt.variable}"
+            name = stmt.variable if isinstance(stmt.variable, str) else getattr(stmt.variable, 'field', 'unknown')
+            msg = f"Implicit global created for assignment to: {name}"
             if not any(d.message == msg for d in self.diagnostics):
-                diag = Diagnostic('WARNING', msg, metadata={"event": "implicit_global_created", "variable": stmt.variable})
+                diag = Diagnostic('WARNING', msg, metadata={"event": "implicit_global_created", "variable": name})
                 self.diagnostics.append(diag)
                 try:
                     logger.warning(msg, extra={"diagnostic": diag.to_dict()})
@@ -452,10 +540,10 @@ class CodeGenerator:
             var_ptr = ir.GlobalVariable(
                 self.module,
                 ir.IntType(32),
-                stmt.variable
+                name
             )
             var_ptr.initializer = ir.Constant(ir.IntType(32), 0)
-            self._declare_global(stmt.variable, var_ptr, 'INTEGER', None)
+            self._declare_global(name, var_ptr, 'INTEGER', None)
         
         # Store the value
         # Heuristic: if the destination is an array alloca (CHAR array), handle
@@ -498,11 +586,29 @@ class CodeGenerator:
     
     def _generate_display_statement(self, stmt: DisplayStatement) -> None:
         """Generate code for DISPLAY statement."""
-        
-        for expr in stmt.expressions:
+        # Create or reuse a single-space string constant for separators
+        fmt_space = ir.Constant(
+            ir.ArrayType(ir.IntType(8), 2),
+            bytearray(b' \x00')
+        )
+        space_name = "fmt_space"
+        fmt_global = None
+        try:
+            fmt_global = self.module.get_global(space_name)
+        except KeyError:
+            fmt_global = ir.GlobalVariable(self.module, fmt_space.type, name=space_name)
+            fmt_global.linkage = 'internal'
+            fmt_global.global_constant = True
+            fmt_global.initializer = fmt_space
+
+        for i, expr in enumerate(stmt.expressions):
             value = self._generate_expression(expr)
             self._generate_display_value(value, expr)
-        
+            # Insert a space between displayed items (but not after last)
+            if i < len(stmt.expressions) - 1:
+                space_ptr = self.builder.bitcast(fmt_global, ir.PointerType(ir.IntType(8)))
+                self.builder.call(self.display_str, [space_ptr])
+
         # Add newline after display
         self.builder.call(self.newline, [])
     
@@ -733,6 +839,14 @@ class CodeGenerator:
             return self._generate_literal(expr)
         elif isinstance(expr, Variable):
             return self._generate_variable_access(expr)
+        # FieldAccess: compute pointer and load the value
+        from src.parser.ast_nodes import FieldAccess
+        if isinstance(expr, FieldAccess):
+            ptr, info = self._get_lvalue_ptr(expr)
+            if ptr is None:
+                return ir.Constant(ir.IntType(32), 0)
+            # Load and return the pointee
+            return self.builder.load(ptr)
         elif isinstance(expr, FunctionCall):
             return self._generate_function_call(expr.name, expr.arguments)
         else:

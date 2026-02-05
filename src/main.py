@@ -28,10 +28,10 @@ _PROJECT_ROOT = os.path.dirname(_SRC_DIR)
 sys.path.insert(0, _SRC_DIR)
 sys.path.insert(0, _PROJECT_ROOT)
 
-from lexer.lexer import Lexer
-from lexer.tokens import Token, TokenType
-from parser.parser import Parser
-from parser.ast_nodes import Program, ASTNode
+from src.lexer.lexer import Lexer
+from src.lexer.tokens import Token, TokenType
+from src.parser.parser import Parser
+from src.parser.ast_nodes import Program, ASTNode
 from codegen.codegen import CodeGenerator, CompilationEngine
 
 class JSONEncoder(json.JSONEncoder):

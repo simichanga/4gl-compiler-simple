@@ -55,6 +55,7 @@ class TokenType(Enum):
     LPAREN = auto()
     RPAREN = auto()
     COMMA = auto()
+    DOT = auto()
     NEWLINE = auto()
 
     # Special

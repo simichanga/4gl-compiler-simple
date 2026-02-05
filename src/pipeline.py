@@ -28,9 +28,9 @@ if str(_src_dir) not in sys.path:
 if str(_src_dir.parent) not in sys.path:
     sys.path.insert(0, str(_src_dir.parent))
 
-from lexer.lexer import Lexer
-from lexer.tokens import Token
-from parser.parser import Parser
+from src.lexer.lexer import Lexer
+from src.lexer.tokens import Token
+from src.parser.parser import Parser
 from src.semantic import SemanticAnalyzer, SymbolTable
 from src.semantic.analyzer import AnalysisResult
 from src.types import TypeRegistry

@@ -59,7 +59,8 @@ class Statement(ASTNode):
 
 @dataclass
 class LetStatement(Statement):
-    variable: str = ""
+    # `variable` may be a simple name or a compound l-value (FieldAccess)
+    variable: any = ""
     expression: 'Expression' = None
 
 @dataclass
@@ -116,6 +117,13 @@ class Literal(Expression):
 @dataclass
 class Variable(Expression):
     name: str = ""
+
+
+@dataclass
+class FieldAccess(Expression):
+    """Represents `base.field` access expressions."""
+    base: Expression = None
+    field: str = ""
 
 @dataclass
 class FunctionCall(Expression):

@@ -289,6 +289,9 @@ class Lexer:
             elif current == ",":
                 self.tokens.append(Token(TokenType.COMMA, ",", start_line, start_col))
                 self.advance()
+            elif current == ".":
+                self.tokens.append(Token(TokenType.DOT, ".", start_line, start_col))
+                self.advance()
             else:
                     msg = f"Unexpected character '{current}' at {start_line}:{start_col}"
                     diag = Diagnostic('ERROR', msg, metadata={'char': current, 'line': start_line, 'column': start_col})
