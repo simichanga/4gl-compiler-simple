@@ -112,6 +112,7 @@ class CodeGenerator:
             'SMALLINT': self._type_mapper.i16,
             'FLOAT': self._type_mapper.double,
             'CHAR': self._type_mapper.i8,
+            'VARCHAR': self._type_mapper.i8,
             'STRING': self._type_mapper.i8_ptr,
             'DATE': self._type_mapper.i64,
             'VOID': self._type_mapper.void
@@ -125,6 +126,8 @@ class CodeGenerator:
         self.malloc = self._runtime.malloc
         self.free = self._runtime.free
         self.strcpy = self._runtime.strcpy
+        self.memset = self._runtime.memset
+        self.memcpy = self._runtime.memcpy
         self.display_int = self._runtime.display_int
         self.display_float = self._runtime.display_float
         self.display_str = self._runtime.display_str
@@ -602,6 +605,145 @@ class CodeGenerator:
         # Evaluate the expression
         value = self._generate_expression(stmt.expression)
 
+        # Special-case: substring assignment `base[start,end] = expr`
+        from src.parser.ast_nodes import SubstringAccess
+        if isinstance(stmt.variable, SubstringAccess):
+            # Resolve base pointer and declared info
+            base = stmt.variable.base
+            start_expr = stmt.variable.start
+            end_expr = stmt.variable.end
+
+            base_ptr, base_info = self._get_lvalue_ptr(base)
+            if base_ptr is None:
+                # fallback warning
+                diag = Diagnostic('WARNING', 'Undefined substring base', metadata={})
+                self.diagnostics.append(diag)
+                return
+
+            # Determine declared kind and max length if available
+            declared_kind = None
+            declared_max = None
+            if base_info is not None:
+                try:
+                    declared_kind, declared_max = base_info
+                except Exception:
+                    declared_kind = base_info
+
+            # Ensure start/end values are generated as i32
+            s_val = self._generate_expression(start_expr)
+            e_val = self._generate_expression(end_expr)
+            # normalize to i32
+            if getattr(s_val, 'type', None) != ir.IntType(32):
+                try:
+                    s_val = self.builder.zext(s_val, ir.IntType(32))
+                except Exception:
+                    s_val = self.builder.trunc(s_val, ir.IntType(32))
+            if getattr(e_val, 'type', None) != ir.IntType(32):
+                try:
+                    e_val = self.builder.zext(e_val, ir.IntType(32))
+                except Exception:
+                    e_val = self.builder.trunc(e_val, ir.IntType(32))
+
+            # Runtime bounds checks: start >= 1 and (if known) end <= declared_max
+            try:
+                exit_fn = self.module.get_global('exit')
+            except KeyError:
+                exit_type = ir.FunctionType(ir.VoidType(), [ir.IntType(32)])
+                exit_fn = ir.Function(self.module, exit_type, 'exit')
+
+            ok_block = self.builder.append_basic_block('substr_ok')
+            err_block = self.builder.append_basic_block('substr_err')
+
+            cond_low = self.builder.icmp_signed('<', s_val, ir.Constant(ir.IntType(32), 1))
+            if declared_max is not None:
+                cond_high = self.builder.icmp_signed('>', e_val, ir.Constant(ir.IntType(32), int(declared_max)))
+                cond_any = self.builder.or_(cond_low, cond_high)
+            else:
+                cond_any = cond_low
+
+            self._safe_cbranch(cond_any, err_block, ok_block)
+
+            # err block
+            self.builder.position_at_end(err_block)
+            msg = "Substring index out of bounds\n"
+            const_msg = ir.Constant(ir.ArrayType(ir.IntType(8), len(msg) + 1), bytearray(msg.encode('utf-8') + b'\x00'))
+            gname = f"fmt_sub_ab_{abs(hash(msg))}"
+            try:
+                gm = self.module.get_global(gname)
+            except KeyError:
+                gm = ir.GlobalVariable(self.module, const_msg.type, name=gname)
+                gm.linkage = 'internal'
+                gm.global_constant = True
+                gm.initializer = const_msg
+            ptr = self.builder.bitcast(gm, ir.PointerType(ir.IntType(8)))
+            self.builder.call(self.display_str, [ptr])
+            self.builder.call(exit_fn, [ir.Constant(ir.IntType(32), 1)])
+            self.builder.unreachable()
+
+            # ok block
+            self.builder.position_at_end(ok_block)
+
+            # Compute zero-based destination pointer: bitcast base_ptr to i8* then gep by (s_val-1)
+            base_i8 = self.builder.bitcast(base_ptr, ir.PointerType(ir.IntType(8)))
+            zero_idx = self.builder.sub(s_val, ir.Constant(ir.IntType(32), 1))
+            dest_ptr = self.builder.gep(base_i8, [zero_idx])
+
+            # Ensure source is i8* (string). If RHS not a pointer, try bitcast/load
+            src = value
+            if not (isinstance(getattr(src, 'type', None), ir.PointerType) and isinstance(src.type.pointee, ir.IntType) and src.type.pointee.width == 8):
+                # If RHS is aggregate (CHAR array), try bitcast the alloca to i8*
+                try:
+                    src = self.builder.bitcast(src, ir.PointerType(ir.IntType(8)))
+                except Exception:
+                    # Fallback: load if it's a pointer-to-pointer
+                    try:
+                        src = self.builder.load(src)
+                    except Exception:
+                        # Give up
+                        return
+
+            # Get source length at runtime
+            strlen = self._runtime.string_length
+            src_len = self.builder.call(strlen, [src])
+
+            # Compute max_copy = e_val - s_val + 1
+            diff = self.builder.sub(e_val, s_val)
+            max_copy = self.builder.add(diff, ir.Constant(ir.IntType(32), 1))
+
+            # copy_len = min(src_len, max_copy)
+            # both are i32; compare and select
+            cmp = self.builder.icmp_signed('<', src_len, max_copy)
+            copy_len = self.builder.select(cmp, src_len, max_copy)
+
+            # Call memcpy(dest_ptr, src, zext(copy_len, i64))
+            dest_i8 = dest_ptr
+            if getattr(dest_i8, 'type', None) != ir.PointerType(ir.IntType(8)):
+                dest_i8 = self.builder.bitcast(dest_i8, ir.PointerType(ir.IntType(8)))
+            self.builder.call(self.memcpy, [dest_i8, src, self.builder.zext(copy_len, ir.IntType(64))])
+
+            # If copy_len < max_copy: pad or set terminator depending on declared kind
+            need_pad_block = self.builder.append_basic_block('substr_needpad')
+            after_pad_block = self.builder.append_basic_block('substr_afterpad')
+            cond_pad = self.builder.icmp_signed('<', copy_len, max_copy)
+            self._safe_cbranch(cond_pad, need_pad_block, after_pad_block)
+
+            # pad block
+            self.builder.position_at_end(need_pad_block)
+            remaining = self.builder.sub(max_copy, copy_len)
+            # compute pad_dest = dest_i8 + zext(copy_len,i32)
+            pad_dest = self.builder.gep(dest_i8, [self.builder.zext(copy_len, ir.IntType(32))])
+            if declared_kind == 'CHAR':
+                # memset(pad_dest, ' ', remaining)
+                self.builder.call(self.memset, [pad_dest, ir.Constant(ir.IntType(32), 32), self.builder.zext(remaining, ir.IntType(64))])
+            elif declared_kind == 'VARCHAR':
+                # set terminator at pad_dest (first byte after copied data)
+                term_ptr = self.builder.bitcast(pad_dest, ir.PointerType(ir.IntType(8)))
+                self.builder.store(ir.Constant(ir.IntType(8), 0), term_ptr)
+            # else: for TEXT or unknown, do nothing
+            self._safe_branch(after_pad_block)
+
+            self.builder.position_at_end(after_pad_block)
+            return
         # Determine l-value pointer and info. Support legacy string name
         if isinstance(stmt.variable, str):
             var_ptr, var_info = self._find_variable(stmt.variable)
@@ -761,6 +903,54 @@ class CodeGenerator:
         # If this is an i8* (pointer to i8) we treat it as a string
         try:
             if isinstance(vtype, ir.PointerType) and isinstance(vtype.pointee, ir.IntType) and vtype.pointee.width == 8:
+                # If this expression corresponds to a CHAR variable, display with padding
+                try:
+                    # expr may be a Variable AST node; check declared var info
+                    if hasattr(expr, 'name'):
+                        ptr, info = self._find_variable(expr.name)
+                        if info is not None:
+                            vname, vsize = info
+                            if vname == 'CHAR' and vsize:
+                                # Allocate temp buffer [vsize+1] on stack
+                                buf_ty = ir.ArrayType(ir.IntType(8), int(vsize) + 1)
+                                temp = self.builder.alloca(buf_ty)
+                                temp_ptr = self.builder.bitcast(temp, ir.PointerType(ir.IntType(8)))
+                                # Copy source into temp using strcpy
+                                self.builder.call(self.strcpy, [temp_ptr, value])
+                                # Get actual length
+                                strlen = self._runtime.string_length
+                                len_val = self.builder.call(strlen, [temp_ptr])
+                                # pad remainder with spaces if needed
+                                # compute remaining = vsize - len_val
+                                remaining = self.builder.sub(ir.Constant(ir.IntType(32), int(vsize)), len_val)
+                                # if remaining > 0 memset(temp_ptr + len_val, ' ', remaining)
+                                cond = self.builder.icmp_signed('>', remaining, ir.Constant(ir.IntType(32), 0))
+                                pad_block = self.builder.append_basic_block('pad')
+                                no_pad_block = self.builder.append_basic_block('nopad')
+                                after_pad = self.builder.append_basic_block('afterpad')
+                                self._safe_cbranch(cond, pad_block, no_pad_block)
+
+                                # pad block
+                                self.builder.position_at_end(pad_block)
+                                # compute dest = temp_ptr + len_val
+                                dest_ptr = self.builder.gep(temp_ptr, [len_val])
+                                # call memset(dest_ptr, 32, remaining)
+                                self.builder.call(self.memset, [dest_ptr, ir.Constant(ir.IntType(32), 32), self.builder.zext(remaining, ir.IntType(64))])
+                                self._safe_branch(after_pad)
+
+                                # no pad
+                                self.builder.position_at_end(no_pad_block)
+                                self._safe_branch(after_pad)
+
+                                # after pad
+                                self.builder.position_at_end(after_pad)
+                                # set terminating null at temp[vsize]
+                                term_ptr = self.builder.gep(temp_ptr, [ir.Constant(ir.IntType(32), int(vsize))])
+                                self.builder.store(ir.Constant(ir.IntType(8), 0), term_ptr)
+                                self.builder.call(self.display_str, [temp_ptr])
+                                return
+                except Exception:
+                    pass
                 self.builder.call(self.display_str, [value])
                 return
         except Exception:
@@ -1071,6 +1261,66 @@ class CodeGenerator:
             return self.builder.zext(not_val, ir.IntType(32))
         elif expr.operator == '+':
             return operand  # Unary plus is a no-op
+        elif expr.operator == 'CLIPPED':
+            # Trim trailing spaces from a string-like operand and return heap i8*
+            # Ensure operand is i8* (pointer to i8)
+            src = operand
+            if not (isinstance(getattr(src, 'type', None), ir.PointerType) and isinstance(src.type.pointee, ir.IntType) and getattr(src.type.pointee, 'width', None) == 8):
+                try:
+                    src = self.builder.bitcast(src, ir.PointerType(ir.IntType(8)))
+                except Exception:
+                    try:
+                        src = self.builder.load(src)
+                    except Exception:
+                        return src
+
+            # call strlen
+            strlen_fn = self._runtime.string_length
+            length = self.builder.call(strlen_fn, [src])  # i32
+
+            # Loop to decrement length while last char == ' '
+            loop_check = self.builder.append_basic_block('clip_check')
+            loop_body = self.builder.append_basic_block('clip_body')
+            loop_done = self.builder.append_basic_block('clip_done')
+
+            self._safe_branch(loop_check)
+
+            # check
+            self.builder.position_at_end(loop_check)
+            is_zero = self.builder.icmp_signed('==', length, ir.Constant(ir.IntType(32), 0))
+            self._safe_cbranch(is_zero, loop_done, loop_body)
+
+            # body: load last byte and compare to space
+            self.builder.position_at_end(loop_body)
+            idx = self.builder.sub(length, ir.Constant(ir.IntType(32), 1))
+            ch_ptr = self.builder.gep(src, [idx])
+            ch = self.builder.load(ch_ptr)
+            is_space = self.builder.icmp_signed('==', ch, ir.Constant(ir.IntType(8), 32))
+            # if space, length = length -1 and repeat
+            dec_block = self.builder.append_basic_block('clip_dec')
+            cont_block = self.builder.append_basic_block('clip_cont')
+            self._safe_cbranch(is_space, dec_block, cont_block)
+
+            self.builder.position_at_end(dec_block)
+            length = self.builder.sub(length, ir.Constant(ir.IntType(32), 1))
+            self._safe_branch(loop_check)
+
+            self.builder.position_at_end(cont_block)
+            self._safe_branch(loop_done)
+
+            # done
+            self.builder.position_at_end(loop_done)
+            # allocate heap of length+1
+            total = self.builder.add(length, ir.Constant(ir.IntType(32), 1))
+            total64 = self.builder.zext(total, ir.IntType(64))
+            heap_ptr = self.builder.call(self.malloc, [total64])
+            heap_i8 = self.builder.bitcast(heap_ptr, ir.PointerType(ir.IntType(8)))
+            # copy length bytes
+            self.builder.call(self.memcpy, [heap_i8, src, self.builder.zext(length, ir.IntType(64))])
+            # set terminating null
+            term_ptr = self.builder.gep(heap_i8, [length])
+            self.builder.store(ir.Constant(ir.IntType(8), 0), term_ptr)
+            return heap_i8
         
         raise NotImplementedError(f"Unary operator {expr.operator} not implemented")
     
@@ -1121,6 +1371,17 @@ class CodeGenerator:
                     # return a bitcast to i8* (pointer to first element).
                     if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'ArrayType':
                         return self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
+            if var_info is not None:
+                var_type, var_size = var_info
+                if var_type == 'VARCHAR' and var_size:
+                    if var_ptr is not None:
+                        try:
+                            pointee = getattr(var_ptr.type, 'pointee', None)
+                        except Exception:
+                            pointee = None
+
+                        if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'ArrayType':
+                            return self.builder.bitcast(var_ptr, ir.PointerType(ir.IntType(8)))
                     # If this is a pointer-to-pointer (i8**), load to get i8*
                     if pointee is not None and getattr(pointee, '__class__', None).__name__ == 'PointerType':
                         loaded = self.builder.load(var_ptr)
@@ -1215,6 +1476,10 @@ class CodeGenerator:
         if upper_name == 'CHAR' and size:
             int_size = int(size) if isinstance(size, str) else size
             return ir.ArrayType(self._type_mapper.i8, int_size)
+        # Handle VARCHAR as fixed buffer of declared length + 1 (end-of-data marker)
+        if upper_name == 'VARCHAR' and size:
+            int_size = int(size) if isinstance(size, str) else size
+            return ir.ArrayType(self._type_mapper.i8, int_size + 1)
         
         # Use cached type_map for primitives
         if upper_name in self.type_map:

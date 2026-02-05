@@ -251,6 +251,10 @@ class Parser:
             TokenType.MONEY,
             TokenType.DATE,
             TokenType.CHAR_KW,
+            TokenType.VARCHAR,
+            TokenType.NVARCHAR,
+            TokenType.NCHAR,
+            TokenType.TEXT,
         )
 
         # Case: type first (e.g., CHAR a or CHAR(2) a)
@@ -456,6 +460,28 @@ class Parser:
                 size_token = self.expect(TokenType.INTEGER)
                 size = size_token.value
                 self.expect(TokenType.RPAREN)
+        elif self.match(TokenType.VARCHAR) or self.match(TokenType.NVARCHAR):
+            # VARCHAR(length) or NVARCHAR(length)
+            tok = self.current_token
+            self.advance()
+            if self.match(TokenType.LPAREN):
+                self.advance()
+                size_token = self.expect(TokenType.INTEGER)
+                size = int(size_token.value)
+                self.expect(TokenType.RPAREN)
+            type_name = "VARCHAR"
+        elif self.match(TokenType.NCHAR):
+            # NCHAR maps to CHAR(size)
+            self.advance()
+            type_name = "CHAR"
+            if self.match(TokenType.LPAREN):
+                self.advance()
+                size_token = self.expect(TokenType.INTEGER)
+                size = int(size_token.value)
+                self.expect(TokenType.RPAREN)
+        elif self.match(TokenType.TEXT):
+            self.advance()
+            type_name = "TEXT"
         elif self.match(TokenType.IDENTIFIER):
             # User-defined type name (e.g., a RECORD type)
             id_token = self.expect(TokenType.IDENTIFIER)
@@ -503,8 +529,8 @@ class Parser:
         expr = self.parse_expression()
 
         # Validate LHS is a Variable or FieldAccess
-        from src.parser.ast_nodes import Variable, FieldAccess, ArrayAccess
-        if not isinstance(lhs, (Variable, FieldAccess, ArrayAccess)):
+        from src.parser.ast_nodes import Variable, FieldAccess, ArrayAccess, SubstringAccess
+        if not isinstance(lhs, (Variable, FieldAccess, ArrayAccess, SubstringAccess)):
             raise self.error("Invalid left-hand side for assignment")
 
         return LetStatement(
@@ -844,11 +870,26 @@ class Parser:
                     continue
                 if self.match(TokenType.LBRACKET):
                     self.advance()
-                    idx_expr = self.parse_expression()
-                    self.expect(TokenType.RBRACKET)
-                    expr = ArrayAccess(base=expr, index=idx_expr, line=token.line, column=token.column)
+                    # Support substring syntax: [start, end]
+                    first_idx = self.parse_expression()
+                    if self.match(TokenType.COMMA):
+                        # substring
+                        self.advance()
+                        second_idx = self.parse_expression()
+                        self.expect(TokenType.RBRACKET)
+                        from src.parser.ast_nodes import SubstringAccess
+
+                        expr = SubstringAccess(base=expr, start=first_idx, end=second_idx, line=token.line, column=token.column)
+                    else:
+                        self.expect(TokenType.RBRACKET)
+                        expr = ArrayAccess(base=expr, index=first_idx, line=token.line, column=token.column)
                     continue
                 break
+            # Postfix CLIPPED operator: `expr CLIPPED`
+            if self.match(TokenType.CLIPPED):
+                self.advance()
+                from src.parser.ast_nodes import UnaryOp
+                expr = UnaryOp(operator='CLIPPED', operand=expr, line=self.current_token.line, column=self.current_token.column)
 
             return expr
 

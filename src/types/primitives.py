@@ -201,6 +201,9 @@ class CharType(Type):
     def __init__(self, size: int):
         if size < 1:
             raise ValueError("CHAR size must be at least 1")
+        # 4GL CHAR limit
+        if size > 32767:
+            raise ValueError("CHAR size must be <= 32767")
         self._size = size
 
     @property
@@ -231,6 +234,80 @@ class CharType(Type):
 
     def to_dict(self) -> dict:
         return {"kind": self.kind.name, "size": self._size}
+
+
+class VarCharType(Type):
+    """
+    Variable-length character type with declared maximum length.
+
+    In program memory, VARCHAR occupies declared_length + 1 bytes
+    (to store end-of-data marker), but semantically behaves as dynamic
+    length up to the declared maximum (<=255).
+    """
+
+    def __init__(self, max_length: int):
+        if max_length < 1 or max_length > 255:
+            raise ValueError("VARCHAR length must be between 1 and 255")
+        self._max_length = max_length
+
+    @property
+    def kind(self) -> TypeKind:
+        return TypeKind.VARCHAR
+
+    @property
+    def size_bytes(self) -> int:
+        return self._max_length + 1
+
+    @property
+    def max_length(self) -> int:
+        return self._max_length
+
+    @property
+    def alignment(self) -> int:
+        return 1
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, VarCharType) and self._max_length == other._max_length
+
+    def __hash__(self) -> int:
+        return hash((TypeKind.VARCHAR, self._max_length))
+
+    def __repr__(self) -> str:
+        return f"VARCHAR({self._max_length})"
+
+
+class TextType(Type):
+    """
+    Large text type. Represented as pointer-like dynamic storage in the runtime.
+    """
+
+    _instance: Optional["TextType"] = None
+
+    def __new__(cls) -> "TextType":
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    @property
+    def kind(self) -> TypeKind:
+        return TypeKind.TEXT
+
+    @property
+    def size_bytes(self) -> Optional[int]:
+        return None
+
+    @property
+    def alignment(self) -> int:
+        return 8
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, TextType)
+
+    def __hash__(self) -> int:
+        return hash(TypeKind.TEXT)
+
+    def __repr__(self) -> str:
+        return "TEXT"
 
 
 class DecimalType(Type):

@@ -30,6 +30,10 @@ class TokenType(Enum):
     PRECISION = auto()
     REAL = auto()
     SMALLFLOAT = auto()
+    VARCHAR = auto()
+    NVARCHAR = auto()
+    NCHAR = auto()
+    TEXT = auto()
     DATE = auto()
     OF = auto()
     IF = auto()
@@ -70,6 +74,7 @@ class TokenType(Enum):
     RBRACKET = auto()
     DOT = auto()
     NEWLINE = auto()
+    CLIPPED = auto()
 
     # Special
     EOF = auto()

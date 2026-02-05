@@ -164,6 +164,11 @@ class LLVMRuntimeDecls:
         read_str_type = ir.FunctionType(t.void, [t.i8_ptr, t.i32])
         self.read_str = ir.Function(self._module, read_str_type, 'read_string')
         self._functions['read_string'] = self.read_str
+
+        # string_length(const char*) -> int
+        string_length_type = ir.FunctionType(t.i32, [t.i8_ptr])
+        self.string_length = ir.Function(self._module, string_length_type, 'string_length')
+        self._functions['string_length'] = self.string_length
     
     def get(self, name: str) -> ir.Function:
         """

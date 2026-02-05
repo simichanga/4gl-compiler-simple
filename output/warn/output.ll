@@ -40,6 +40,8 @@ declare double @"read_float"()
 
 declare void @"read_string"(i8* %".1", i32 %".2")
 
+declare i32 @"string_length"(i8* %".1")
+
 define void @"a"()
 {
 entry:

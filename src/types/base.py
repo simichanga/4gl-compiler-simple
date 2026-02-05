@@ -23,6 +23,8 @@ class TypeKind(Enum):
     CHAR = auto()
     DATE = auto()
     STRING = auto()  # Dynamic string (pointer)
+    VARCHAR = auto()
+    TEXT = auto()
     ARRAY = auto()
     RECORD = auto()
 

@@ -899,6 +899,84 @@ class SemanticAnalyzer:
                 node
             )
             return None
+        elif node_type == 'SubstringAccess':
+            # Validate substring assignment target: base[start,end]
+            base = getattr(node, 'base', None)
+            start = getattr(node, 'start', None)
+            end = getattr(node, 'end', None)
+
+            # Resolve base variable
+            base_name = None
+            if base and type(base).__name__ == 'Variable':
+                base_name = base.name
+            elif base and type(base).__name__ == 'FieldAccess':
+                cur = base
+                while cur and type(cur).__name__ in ('FieldAccess', 'ArrayAccess', 'SubstringAccess'):
+                    cur = getattr(cur, 'base', None)
+                if cur and type(cur).__name__ == 'Variable':
+                    base_name = cur.name
+
+            if not base_name:
+                self._warn("Undefined substring base")
+                return None
+
+            sym = self._symbols.lookup(base_name)
+            if not sym:
+                self._warn(f"Undefined base '{base_name}'")
+                return None
+
+            declared = getattr(sym, 'declared_type', None)
+
+            # Check index expressions and try to constant-fold
+            s_val = None
+            e_val = None
+            try:
+                if hasattr(start, 'value'):
+                    s_val = int(start.value)
+            except Exception:
+                s_val = None
+            try:
+                if hasattr(end, 'value'):
+                    e_val = int(end.value)
+            except Exception:
+                e_val = None
+
+            # Range validation for CHAR and VARCHAR
+            try:
+                from src.types.primitives import CharType, VarCharType, TextType
+                if isinstance(declared, CharType):
+                    maxlen = declared.char_length
+                    if s_val is not None and s_val < 1:
+                        self._error(SemanticErrorKind.INVALID_OPERATION, f"Substring start {s_val} must be >= 1", node)
+                        return None
+                    if e_val is not None and e_val > maxlen:
+                        self._error(SemanticErrorKind.INVALID_OPERATION, f"Substring end {e_val} exceeds CHAR({maxlen})", node)
+                        return None
+                    # Return substring char type
+                    if s_val is not None and e_val is not None:
+                        length = max(0, e_val - s_val + 1)
+                        return self._types.char(length if length > 0 else 1)
+                    return declared
+                if isinstance(declared, VarCharType):
+                    maxlen = declared.max_length
+                    if s_val is not None and s_val < 1:
+                        self._error(SemanticErrorKind.INVALID_OPERATION, f"Substring start {s_val} must be >= 1", node)
+                        return None
+                    if e_val is not None and e_val > maxlen:
+                        self._error(SemanticErrorKind.INVALID_OPERATION, f"Substring end {e_val} exceeds VARCHAR({maxlen})", node)
+                        return None
+                    if s_val is not None and e_val is not None:
+                        length = max(0, e_val - s_val + 1)
+                        return self._types.from_name('VARCHAR', length)
+                    return declared
+                if isinstance(declared, TextType):
+                    # TEXT has no strict bounds
+                    return declared
+            except Exception:
+                pass
+
+            # Fallback
+            return None
         
         self._error(
             SemanticErrorKind.INVALID_OPERATION,
@@ -985,6 +1063,79 @@ class SemanticAnalyzer:
             if isinstance(sym.declared_type, ArrayType):
                 return sym.declared_type.element_type
             return self._types.integer
+
+        elif expr_type == "SubstringAccess":
+            # Substring: base[start,end] only valid for CHAR/VARCHAR/TEXT-like types
+            base = getattr(expr, 'base', None)
+            start = getattr(expr, 'start', None)
+            end = getattr(expr, 'end', None)
+
+            # resolve base variable
+            base_name = None
+            if base and type(base).__name__ == 'Variable':
+                base_name = base.name
+            elif base and type(base).__name__ == 'FieldAccess':
+                cur = base
+                while cur and type(cur).__name__ in ('FieldAccess', 'ArrayAccess', 'SubstringAccess'):
+                    cur = getattr(cur, 'base', None)
+                if cur and type(cur).__name__ == 'Variable':
+                    base_name = cur.name
+
+            if not base_name:
+                self._error(
+                    SemanticErrorKind.UNDEFINED_VARIABLE,
+                    "Undefined substring base",
+                    expr,
+                )
+                return None
+
+            sym = self._symbols.lookup(base_name)
+            if not sym:
+                self._error(
+                    SemanticErrorKind.UNDEFINED_VARIABLE,
+                    f"Undefined base '{base_name}'",
+                    expr,
+                    base_name,
+                )
+                return None
+
+            declared = getattr(sym, 'declared_type', None)
+            # Validate index expressions types
+            self._infer_type(start)
+            self._infer_type(end)
+
+            # If base is CHAR, return CHAR(length) if indices are literal integers
+            try:
+                from src.types.primitives import CharType, VarCharType
+                if isinstance(declared, CharType):
+                    if hasattr(start, 'value') and hasattr(end, 'value'):
+                        s = int(start.value)
+                        e = int(end.value)
+                        length = max(0, min(e - s + 1, declared.char_length))
+                        return self._types.char(length if length > 0 else 1)
+                    return declared
+                if isinstance(declared, VarCharType):
+                    if hasattr(start, 'value') and hasattr(end, 'value'):
+                        s = int(start.value)
+                        e = int(end.value)
+                        length = max(0, e - s + 1)
+                        # result can be VARCHAR(length)
+                        return self._types.from_name('VARCHAR', length)
+                    # unknown slice -> VARCHAR up to declared max
+                    return declared
+            except Exception:
+                pass
+
+            # TEXT and other types: return TEXT
+            try:
+                from src.types.primitives import TextType
+                if isinstance(declared, TextType):
+                    return declared
+            except Exception:
+                pass
+
+            # Fallback
+            return None
         
         elif expr_type == "BinaryOp":
             left_type = self._infer_type(expr.left)
@@ -1023,13 +1174,33 @@ class SemanticAnalyzer:
             op = expr.op if hasattr(expr, 'op') else expr.operator
             if op in ('NOT', '!'):
                 return self._types.integer
-            
+            if op == 'CLIPPED':
+                # CLIPPED trims trailing spaces but type remains same kind
+                return operand_type
+
             return operand_type
         
         elif expr_type == "FunctionCall":
             func_name = expr.function_name if hasattr(expr, 'function_name') else expr.name
+            # Built-in functions handled without prior declaration
+            try:
+                nm = func_name.upper()
+                if nm == 'LENGTH':
+                    # ensure argument types are inferred
+                    args = expr.arguments if hasattr(expr, 'arguments') else []
+                    for arg in args or []:
+                        self._infer_type(arg)
+                    return self._types.integer
+                if nm == 'ASCII':
+                    args = expr.arguments if hasattr(expr, 'arguments') else []
+                    for arg in args or []:
+                        self._infer_type(arg)
+                    return self._types.char(1)
+            except Exception:
+                pass
+
             func_sym = self._symbols.lookup(func_name)
-            
+
             if not func_sym:
                 self._error(
                     SemanticErrorKind.UNDEFINED_FUNCTION,
@@ -1038,7 +1209,7 @@ class SemanticAnalyzer:
                     func_name
                 )
                 return None
-            
+
             if not isinstance(func_sym, FunctionSymbol):
                 self._error(
                     SemanticErrorKind.NOT_A_FUNCTION,
@@ -1047,12 +1218,12 @@ class SemanticAnalyzer:
                     func_name
                 )
                 return None
-            
+
             # Check arguments
             args = expr.arguments if hasattr(expr, 'arguments') else []
             for arg in args or []:
                 self._infer_type(arg)
-            
+
             return func_sym.return_type
         
         elif expr_type == "Identifier":

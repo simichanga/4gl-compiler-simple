@@ -137,6 +137,14 @@ class ArrayAccess(Expression):
     base: Expression = None
     index: Expression = None
 
+
+@dataclass
+class SubstringAccess(Expression):
+    """Represents `base[start, end]` substring expressions."""
+    base: Expression = None
+    start: Expression = None
+    end: Expression = None
+
 @dataclass
 class FunctionCall(Expression):
     name: str = ""

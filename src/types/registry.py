@@ -17,7 +17,13 @@ from src.types.primitives import (
     DateType,
     StringType,
 )
-from src.types.primitives import SmallFloatType, DecimalType, MoneyType
+from src.types.primitives import (
+    SmallFloatType,
+    DecimalType,
+    MoneyType,
+    VarCharType,
+    TextType,
+)
 
 
 class TypeRegistry:
@@ -37,6 +43,7 @@ class TypeRegistry:
         self._smallint = SmallIntType()
         self._float = FloatType()
         self._smallfloat = SmallFloatType()
+        self._text = TextType()
         self._date = DateType()
         self._string = StringType()
 
@@ -74,6 +81,10 @@ class TypeRegistry:
     @property
     def string(self) -> StringType:
         return self._string
+
+    @property
+    def text(self) -> TextType:
+        return self._text
 
     def char(self, size: int) -> CharType:
         """
@@ -129,6 +140,19 @@ class TypeRegistry:
                 p = int(size) if size is not None else 16
                 s = 2
             return MoneyType(p, s)
+        if upper_name == "VARCHAR":
+            # size passed as int
+            l = int(size) if isinstance(size, int) else (int(size) if size is not None else 255)
+            return VarCharType(l)
+        if upper_name == "TEXT":
+            return self._text
+        if upper_name == "NCHAR":
+            # NCHAR is locale-sensitive, map to CHAR for type system
+            return self.char(size or 1)
+        if upper_name == "NVARCHAR":
+            # NVARCHAR maps to VARCHAR
+            l = int(size) if isinstance(size, int) else (int(size) if size is not None else 255)
+            return VarCharType(l)
         if upper_name == "DATE":
             return self._date
         if upper_name == "STRING":
