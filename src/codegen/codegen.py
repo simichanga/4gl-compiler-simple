@@ -228,8 +228,22 @@ class CodeGenerator:
     
     def generate_code(self, program: Program) -> ir.Module:
         """Generate LLVM IR for the entire program."""
-        
-        # Generate all function definitions first
+        # First, process record definitions so struct types are available
+        # to subsequent code generation (variable allocations, params).
+        for definition in program.definitions:
+            from parser.ast_nodes import RecordDef
+            if isinstance(definition, RecordDef):
+                # Build LLVM struct type for the record
+                field_types: List[ir.Type] = []
+                for f in definition.fields:
+                    llvm_ft = self._get_llvm_type(f.type_name, f.size)
+                    field_types.append(llvm_ft)
+
+                struct_type = ir.LiteralStructType(field_types)
+                # Store in type_map under upper-case name for lookup
+                self.type_map[definition.name.upper()] = struct_type
+
+        # Generate all function definitions next
         for definition in program.definitions:
             if isinstance(definition, FunctionDef):
                 self._generate_function_def(definition)
@@ -878,6 +892,13 @@ class CodeGenerator:
             # initialize array with null bytes; var_decl.size may be string
             size = int(var_decl.size) if isinstance(var_decl.size, str) else var_decl.size
             init_val = ir.Constant(llvm_type, bytearray(b'\x00' * size))
+        elif getattr(llvm_type, '__class__', None).__name__ == 'LiteralStructType':
+            # Initialize struct with zero initializer using the type mapper helper
+            try:
+                init_val = self._type_mapper.get_zero_initializer(llvm_type)
+            except Exception:
+                # Fallback to null constant if helper fails
+                init_val = ir.Constant(llvm_type, [ir.Constant(self._type_mapper.i32, 0) for _ in getattr(llvm_type, 'elements', [])])
         elif var_decl.type_name in ['INTEGER', 'SMALLINT']:
             init_val = ir.Constant(llvm_type, 0)
         elif var_decl.type_name == 'FLOAT':
