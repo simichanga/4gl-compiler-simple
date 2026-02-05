@@ -119,6 +119,8 @@ class CodeGenerator:
 
         # Map record type name -> ordered list of field names (upper-case)
         self.record_field_index: Dict[str, List[str]] = {}
+        # Names of globals that should be dynamically allocated at startup
+        self.dynamic_globals: set = set()
         
         # Runtime functions (exposed for direct access)
         self.printf = self._runtime.printf
@@ -261,7 +263,18 @@ class CodeGenerator:
                 else:
                     llvm_type = self._get_llvm_type(definition.type_name, definition.size)
 
-                gv = ir.GlobalVariable(self.module, llvm_type, definition.name)
+                # If variable marked DYNAMIC, create a global pointer and initialize at runtime
+                if getattr(definition, 'storage', None) == 'DYNAMIC':
+                    gv = ir.GlobalVariable(self.module, ir.PointerType(llvm_type), definition.name)
+                    # initialize to null
+                    try:
+                        gv.initializer = ir.Constant(ir.PointerType(llvm_type), None)
+                    except Exception:
+                        gv.initializer = ir.Constant(ir.PointerType(self._type_mapper.i8), None)
+                    self.dynamic_globals.add(definition.name)
+                else:
+                    gv = ir.GlobalVariable(self.module, llvm_type, definition.name)
+
                 # Try to initialize with a zero-initializer via the type mapper
                 try:
                     init_val = self._type_mapper.get_zero_initializer(llvm_type)
@@ -279,7 +292,9 @@ class CodeGenerator:
                         init_val = ir.Constant(llvm_type, None)
 
                 try:
-                    gv.initializer = init_val
+                    # For static globals, set initializer
+                    if getattr(definition, 'storage', None) != 'DYNAMIC':
+                        gv.initializer = init_val
                 except Exception:
                     # Some composite types may not accept the initializer; ignore
                     pass
@@ -289,6 +304,18 @@ class CodeGenerator:
                 if getattr(definition, 'is_array', False):
                     declared_size = int(definition.upper_bound - definition.lower_bound + 1)
                 self._declare_global(definition.name, gv, definition.type_name, declared_size)
+
+        # After globals created, track dynamic allocation requirements (name -> (llvm_type, defn))
+        self._dynamic_alloc_specs = {}
+        for definition in program.definitions:
+            if isinstance(definition, VariableDecl) and getattr(definition, 'storage', None) == 'DYNAMIC':
+                if getattr(definition, 'is_array', False):
+                    elem_ty = self._get_llvm_type(definition.type_name, definition.size)
+                    length = int(definition.upper_bound - definition.lower_bound + 1)
+                    llvm_type = ir.ArrayType(elem_ty, length)
+                else:
+                    llvm_type = self._get_llvm_type(definition.type_name, definition.size)
+                self._dynamic_alloc_specs[definition.name] = (llvm_type, definition)
 
         # Generate all function definitions next
         for definition in program.definitions:
@@ -433,6 +460,29 @@ class CodeGenerator:
         
         # Allocate space for local variables (scoped)
         self.symbols.push_scope()
+        # Initialize dynamic globals (malloc + store pointer into global)
+        for name, spec in getattr(self, '_dynamic_alloc_specs', {}).items():
+            llvm_type, var_def = spec
+            # Compute allocation size in bytes
+            alloc_size = self._sizeof(llvm_type)
+            # Call malloc(size)
+            try:
+                size_const = ir.Constant(self._type_mapper.i64, alloc_size)
+                raw = self.builder.call(self.malloc, [size_const])
+            except Exception:
+                # Fallback to i64 constant of 0 to avoid crashing generation
+                raw = self.builder.call(self.malloc, [ir.Constant(self._type_mapper.i64, int(alloc_size))])
+            # Bitcast to typed pointer
+            try:
+                typed_ptr = self.builder.bitcast(raw, ir.PointerType(llvm_type))
+            except Exception:
+                typed_ptr = self.builder.bitcast(raw, ir.PointerType(self._type_mapper.i8))
+            # Store into the global variable (which is a pointer global)
+            try:
+                gv = self.module.get_global(name)
+                self.builder.store(typed_ptr, gv)
+            except KeyError:
+                pass
         for local_var in main_block.locals:
             self._allocate_variable(local_var)
         
@@ -704,7 +754,6 @@ class CodeGenerator:
     
     def _generate_display_value(self, value: ir.Value, expr) -> None:
         """Generate code to display a value using appropriate runtime function."""
-        
         if isinstance(expr, Literal):
             if expr.type_name == "INTEGER":
                 self.builder.call(self.display_int, [value])
@@ -712,27 +761,51 @@ class CodeGenerator:
                 self.builder.call(self.display_float, [value])
             elif expr.type_name == "STRING":
                 # Create global string constant
-                str_val = expr.value.strip('"\'')  # Remove quotes
+                str_val = expr.value.strip('\"\'')  # Remove quotes
                 const_str = ir.Constant(
                     ir.ArrayType(ir.IntType(8), len(str_val) + 1),
                     bytearray(str_val.encode('utf-8') + b'\x00')
                 )
-                global_str = ir.GlobalVariable(
-                    self.module, 
-                    const_str.type, 
-                    f"str.{hash(str_val)}"
-                )
-                global_str.linkage = 'internal'
-                global_str.global_constant = True
-                global_str.initializer = const_str
-                
+                gname = f"str.{abs(hash(str_val))}"
+                try:
+                    global_str = self.module.get_global(gname)
+                except KeyError:
+                    global_str = ir.GlobalVariable(self.module, const_str.type, gname)
+                    global_str.linkage = 'internal'
+                    global_str.global_constant = True
+                    global_str.initializer = const_str
+
                 # Get pointer to string
                 str_ptr = self.builder.bitcast(global_str, ir.PointerType(ir.IntType(8)))
                 self.builder.call(self.display_str, [str_ptr])
-        else:
-            # For variables, we need to determine type at runtime
-            # For prototyping, assume integer
+            else:
+                # Fallback for unknown literal type
+                self.builder.call(self.display_int, [value])
+            return
+
+        # Non-literal expressions: decide based on the produced IR value type.
+        vtype = getattr(value, 'type', None)
+
+        # If this is an i8* (pointer to i8) we treat it as a string
+        try:
+            if isinstance(vtype, ir.PointerType) and isinstance(vtype.pointee, ir.IntType) and vtype.pointee.width == 8:
+                self.builder.call(self.display_str, [value])
+                return
+        except Exception:
+            pass
+
+        # If it's an integer, display as integer
+        if isinstance(vtype, ir.IntType):
             self.builder.call(self.display_int, [value])
+            return
+
+        # If it's a float/double
+        if getattr(vtype, '__class__', None).__name__ == 'DoubleType':
+            self.builder.call(self.display_float, [value])
+            return
+
+        # Conservatively default to integer display
+        self.builder.call(self.display_int, [value])
     
     def _generate_if_statement(self, stmt: IfStatement) -> None:
         """Generate code for IF statement."""
@@ -1031,15 +1104,28 @@ class CodeGenerator:
     
     def _generate_literal(self, expr: Literal) -> ir.Value:
         """Generate code for literal value."""
-        
         if expr.type_name == "INTEGER":
             return ir.Constant(ir.IntType(32), int(expr.value))
         elif expr.type_name == "FLOAT":
             return ir.Constant(ir.DoubleType(), float(expr.value))
         elif expr.type_name == "STRING":
-            # For now, return string length as integer
+            # Return a pointer to a global null-terminated string constant
             str_content = expr.value.strip('"\'')
-            return ir.Constant(ir.IntType(32), len(str_content))
+            const_str = ir.Constant(
+                ir.ArrayType(ir.IntType(8), len(str_content) + 1),
+                bytearray(str_content.encode('utf-8') + b'\x00')
+            )
+            gname = f"str.{abs(hash(str_content))}"
+            try:
+                global_str = self.module.get_global(gname)
+            except KeyError:
+                global_str = ir.GlobalVariable(self.module, const_str.type, gname)
+                global_str.linkage = 'internal'
+                global_str.global_constant = True
+                global_str.initializer = const_str
+
+            # Bitcast to i8* and return pointer
+            return self.builder.bitcast(global_str, ir.PointerType(ir.IntType(8)))
         else:
             # Default to integer 0
             return ir.Constant(ir.IntType(32), 0)
@@ -1048,6 +1134,24 @@ class CodeGenerator:
         """Generate code for variable access."""
         # Use symbol-table helper to resolve declaration and pointer
         var_ptr, var_info = self._find_variable(expr.name)
+        # If this is a dynamically-allocated global, load the heap pointer first
+        if expr.name in getattr(self, 'dynamic_globals', set()):
+            if var_ptr is not None:
+                # var_ptr is a global pointer to the heap object; load it
+                heap_ptr = self.builder.load(var_ptr)
+                # If CHAR array, return i8* pointer
+                if var_info is not None:
+                    var_type, var_size = var_info
+                    if var_type == 'CHAR' and var_size:
+                        try:
+                            return self.builder.bitcast(heap_ptr, ir.PointerType(ir.IntType(8)))
+                        except Exception:
+                            return heap_ptr
+                # Otherwise load value from heap pointer
+                try:
+                    return self.builder.load(heap_ptr)
+                except Exception:
+                    return heap_ptr
 
         if var_info is not None:
             var_type, var_size = var_info
@@ -1163,6 +1267,100 @@ class CodeGenerator:
         
         # Default to i32 for unknown types
         return self._type_mapper.i32
+
+    def _sizeof(self, llvm_type: ir.Type) -> int:
+        """Compute size in bytes of an LLVM type using target data when
+        available. Falls back to a conservative heuristic if target-data
+        queries are not possible (e.g., llvmlite binding limitations).
+        """
+        # First, try to use LLVM target-data for exact ABI size
+        try:
+            layout = getattr(self.module, 'data_layout', None)
+            if layout:
+                td = llvm.create_target_data(str(layout))
+                try:
+                    # TargetData.get_abi_size may accept llvmlite.ir types
+                    s = td.get_abi_size(llvm_type)
+                    return int(s)
+                except Exception:
+                    # If the direct call fails, try a fallback by materializing
+                    # a temporary module with a global of the requested type and
+                    # asking the binding api for that global's type size.
+                    try:
+                        tmp_mod = ir.Module(name="_sizeof_tmp")
+                        g = ir.GlobalVariable(tmp_mod, llvm_type, name="_tmp")
+                        # parse with binding to get a binding-level module
+                        bmod = llvm.parse_assembly(str(tmp_mod))
+                        bmod.verify()
+                        td2 = llvm.create_target_data(str(layout))
+                        # find the global in binding module and query its type
+                        bglob = None
+                        for gv in bmod.global_variables:
+                            bglob = gv
+                            break
+                        if bglob is not None:
+                            s2 = td2.get_abi_size(bglob.type.pointee)
+                            return int(s2)
+                    except Exception:
+                        pass
+        except Exception:
+            # Best-effort only; fall back to heuristic below
+            pass
+
+        # Heuristic fallback (alignment-aware)
+        def align_to(x: int, a: int) -> int:
+            return ((x + a - 1) // a) * a
+
+        def align_of(t: ir.Type) -> int:
+            # Return alignment in bytes for basic LLVM types (conservative)
+            if isinstance(t, ir.IntType):
+                return max(1, t.width // 8)
+            if getattr(t, '__class__', None).__name__ == 'DoubleType':
+                return 8
+            if getattr(t, '__class__', None).__name__ == 'FloatType':
+                return 4
+            if isinstance(t, ir.PointerType):
+                return 8
+            if getattr(t, '__class__', None).__name__ == 'ArrayType':
+                return align_of(t.element)
+            if getattr(t, '__class__', None).__name__ == 'LiteralStructType':
+                max_a = 1
+                for e in getattr(t, 'elements', []):
+                    max_a = max(max_a, align_of(e))
+                return max_a
+            return 8
+
+        # Int types
+        if isinstance(llvm_type, ir.IntType):
+            return max(1, llvm_type.width // 8)
+        # Double
+        if getattr(llvm_type, '__class__', None).__name__ == 'DoubleType':
+            return 8
+        # Float
+        if getattr(llvm_type, '__class__', None).__name__ == 'FloatType':
+            return 4
+        # Pointer -> pointer size (conservative)
+        if isinstance(llvm_type, ir.PointerType):
+            return 8
+        # Array: element size * count, aligned to element alignment
+        if getattr(llvm_type, '__class__', None).__name__ == 'ArrayType':
+            elem = llvm_type.element
+            count = int(llvm_type.count)
+            elem_size = self._sizeof(elem)
+            return elem_size * count
+        # Literal struct: compute offsets with natural alignment and tail padding
+        if getattr(llvm_type, '__class__', None).__name__ == 'LiteralStructType':
+            offset = 0
+            max_a = 1
+            for e in getattr(llvm_type, 'elements', []):
+                a = align_of(e)
+                max_a = max(max_a, a)
+                offset = align_to(offset, a)
+                offset += self._sizeof(e)
+            total = align_to(offset, max_a)
+            return total
+        # Fallback: 8 bytes
+        return 8
 
     # ===== Symbol table helpers =====
     def _find_variable(self, name: str):

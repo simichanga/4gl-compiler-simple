@@ -275,7 +275,6 @@ class TestPipelineIntegration:
         result = compile_source(source)
         assert result.success
 
-    @pytest.mark.xfail(reason="Existing codegen has type mismatch for CHAR - to be fixed in codegen refactor")
     def test_char_variable(self):
         source = """
         MAIN

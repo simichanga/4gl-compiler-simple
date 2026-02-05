@@ -36,6 +36,8 @@ class TokenType(Enum):
     LET = auto()
     CALL = auto()
     RECORD = auto()
+    STATIC = auto()
+    DYNAMIC = auto()
 
     # Operators
     PLUS = auto()

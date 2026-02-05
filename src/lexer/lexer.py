@@ -39,6 +39,8 @@ class Lexer:
         "OR": TokenType.OR,
         "NOT": TokenType.NOT,
         "RECORD": TokenType.RECORD,
+        "STATIC": TokenType.STATIC,
+        "DYNAMIC": TokenType.DYNAMIC,
     }
 
     def __init__(self, source: str) -> None:
