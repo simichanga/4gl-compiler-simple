@@ -17,6 +17,7 @@ class TokenType(Enum):
     MAIN = auto()
     END = auto()
     DEFINE = auto()
+    RECORD = auto()  # Added for record support
     INTEGER_KW = auto()
     CHAR_KW = auto()
     SMALLINT = auto()

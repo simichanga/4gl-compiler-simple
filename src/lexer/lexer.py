@@ -17,6 +17,7 @@ class Lexer:
         "MAIN": TokenType.MAIN,
         "END": TokenType.END,
         "DEFINE": TokenType.DEFINE,
+        "RECORD": TokenType.RECORD,
         "INTEGER": TokenType.INTEGER_KW,
         "CHAR": TokenType.CHAR_KW,
         "SMALLINT": TokenType.SMALLINT,

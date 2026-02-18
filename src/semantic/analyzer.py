@@ -482,6 +482,36 @@ class SemanticAnalyzer:
                     self._warn(
                         f"Assigning {value_type.kind.name} to {target_type.kind.name}"
                     )
+                    
+        # Handle record initialization
+        if hasattr(stmt, 'is_record_init') and stmt.is_record_init:
+            record_type = target_type
+            if isinstance(record_type, RecordType):
+                for field_name, expr in stmt.fields.items():
+                    field = record_type.get_field(field_name)
+                    if not field:
+                        self._error(
+                            SemanticErrorKind.INVALID_RECORD_FIELD,
+                            f"Record has no field '{field_name}'",
+                            stmt,
+                            field_name
+                        )
+                        continue
+                        
+                    field_type = field.field_type
+                    expr_type = self._infer_type(expr)
+                    
+                    if expr_type and not self._types_compatible(expr_type, field_type):
+                        self._warn(
+                            f"Assigning {expr_type.kind.name} to record field "
+                            f"{field_name} expecting {field_type.kind.name}"
+                        )
+            else:
+                self._error(
+                    SemanticErrorKind.INVALID_OPERATION,
+                    "Initializing non-record type with record values",
+                    stmt
+                )
     
     def _validate_display(self, stmt) -> None:
         """Validate a DISPLAY statement."""
@@ -671,6 +701,30 @@ class SemanticAnalyzer:
             if isinstance(sym.declared_type, ArrayType):
                 return sym.declared_type.element_type
             return None
+            
+        elif node_type == "RecordFieldAccess":
+            record_type = self._infer_type(node.record)
+            
+            if not isinstance(record_type, RecordType):
+                self._error(
+                    SemanticErrorKind.INVALID_RECORD_FIELD,
+                    f"Accessing field '{node.field}' of non-record type",
+                    node,
+                    node.field
+                )
+                return None
+                
+            field = record_type.get_field(node.field)
+            if not field:
+                self._error(
+                    SemanticErrorKind.INVALID_RECORD_FIELD,
+                    f"Record has no field '{node.field}'",
+                    node,
+                    node.field
+                )
+                return None
+                
+            return field.field_type
         
         self._error(
             SemanticErrorKind.INVALID_OPERATION,
@@ -800,6 +854,30 @@ class SemanticAnalyzer:
                 )
                 return None
             return sym.declared_type
+            
+        elif expr_type == "RecordFieldAccess":
+            record_type = self._infer_type(expr.record)
+            
+            if not isinstance(record_type, RecordType):
+                self._error(
+                    SemanticErrorKind.INVALID_RECORD_FIELD,
+                    f"Accessing field '{expr.field}' of non-record type",
+                    expr,
+                    expr.field
+                )
+                return None
+                
+            field = record_type.get_field(expr.field)
+            if not field:
+                self._error(
+                    SemanticErrorKind.INVALID_RECORD_FIELD,
+                    f"Record has no field '{expr.field}'",
+                    expr,
+                    expr.field
+                )
+                return None
+                
+            return field.field_type
         
         return None
     

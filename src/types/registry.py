@@ -17,6 +17,7 @@ from src.types.primitives import (
     DateType,
     StringType,
 )
+from src.types.compound import RecordType, RecordField
 
 
 class TypeRegistry:
@@ -78,6 +79,19 @@ class TypeRegistry:
         if size not in self._char_types:
             self._char_types[size] = CharType(size)
         return self._char_types[size]
+
+    def record(self, name: Optional[str], fields: list) -> RecordType:
+        """
+        Create a record type with the specified name and fields.
+        
+        Args:
+            name: The name of the record type (can be None for anonymous)
+            fields: List of RecordField objects defining the record structure
+            
+        Returns:
+            A new RecordType instance
+        """
+        return RecordType(name, fields)
 
     def from_name(self, name: str, size: Optional[int] = None) -> Type:
         """

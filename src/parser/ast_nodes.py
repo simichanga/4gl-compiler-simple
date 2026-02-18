@@ -25,6 +25,15 @@ class VariableDecl(Definition):
     name: str = ""
     type_name: str = ""
     size: Optional[int] = None
+    # Added for record support
+    fields: List['RecordFieldDecl'] = field(default_factory=list)  # Used for record fields
+    is_record: bool = False  # Flag indicating if this is a record type
+
+@dataclass
+class RecordFieldDecl(ASTNode):  # New AST node for record fields
+    name: str = ""
+    type_name: str = ""
+    size: Optional[int] = None
 
 @dataclass
 class FunctionDef(Definition):

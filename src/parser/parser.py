@@ -9,16 +9,17 @@ It handles:
 2. Basic statements (LET, DISPLAY, IF, WHILE, FOR, etc.)
 3. Expressions and operators
 4. Type specifications
+5. Record definitions
 """
 from typing import List, Optional
 
-from lexer.tokens import Token, TokenType
-from parser.ast_nodes import (BinaryOp, CallStatement, Definition,
+from src.lexer.tokens import Token, TokenType
+from src.parser.ast_nodes import (BinaryOp, CallStatement, Definition,
                                   DisplayStatement, Expression, ForStatement,
                                   FunctionCall, FunctionDef, IfStatement,
                                   LetStatement, Literal, MainBlock, Program,
                                   ReturnStatement, Statement, UnaryOp,
-                                  Variable, VariableDecl, WhileStatement)
+                                  Variable, VariableDecl, WhileStatement, RecordFieldDecl)
 from src.diagnostics import Diagnostic
 from src.logging_config import get_logger
 
@@ -181,7 +182,7 @@ class Parser:
             self.expect(TokenType.RPAREN)
 
         # Parse local variables. If a DEFINE matches a parameter name,
-        # update the parameter's type/size instead of adding a separate local.
+        # update the parameter's type instead of adding a separate local.
         locals_list: List[VariableDecl] = []
         while self.match(TokenType.DEFINE):
             decls = self.parse_variable_decl()
@@ -275,17 +276,24 @@ class Parser:
         while True:
             name_token = self.expect(TokenType.IDENTIFIER)
 
-            type_name, size = self.parse_type()
+            # Check if this is a record definition
+            if self.match(TokenType.RECORD):
+                self.advance()  # consume RECORD token
+                record_decl = self.parse_record_definition(name_token.value, start_token.line, start_token.column)
+                record_decl.is_record = True
+                decls.append(record_decl)
+            else:
+                type_name, size = self.parse_type()
 
-            decls.append(
-                VariableDecl(
-                    name=name_token.value,
-                    type_name=type_name,
-                    size=size,
-                    line=start_token.line,
-                    column=name_token.column,
+                decls.append(
+                    VariableDecl(
+                        name=name_token.value,
+                        type_name=type_name,
+                        size=size,
+                        line=start_token.line,
+                        column=name_token.column,
+                    )
                 )
-            )
 
             # If there's a comma, consume it and continue parsing more declarations
             if self.match(TokenType.COMMA):
@@ -295,6 +303,50 @@ class Parser:
             break
 
         return decls
+
+    def parse_record_definition(self, record_name: str, line: int, column: int) -> VariableDecl:
+        """Parse RECORD ... END RECORD definition."""
+        fields: List[RecordFieldDecl] = []
+
+        # Parse fields until END RECORD
+        while not self.match(TokenType.END):
+            # Parse field name
+            field_name_token = self.expect(TokenType.IDENTIFIER)
+            field_name = field_name_token.value
+
+            # Expect comma separator
+            self.expect(TokenType.COMMA)
+
+            # Parse field type
+            type_name, size = self.parse_type()
+
+            fields.append(RecordFieldDecl(
+                name=field_name,
+                type_name=type_name,
+                size=size,
+                line=field_name_token.line,
+                column=field_name_token.column
+            ))
+
+            # After each field, there might be a comma to continue to next field
+            # or we might reach END RECORD
+            if not self.match(TokenType.END):
+                # If not END, we expect another field, so consume comma if present
+                if self.match(TokenType.COMMA):
+                    self.advance()
+
+        # Expect END and RECORD tokens
+        self.expect(TokenType.END)
+        self.expect(TokenType.RECORD)
+
+        return VariableDecl(
+            name=record_name,
+            type_name="RECORD",
+            fields=fields,
+            is_record=True,
+            line=line,
+            column=column
+        )
 
     def parse_type(self) -> tuple[str, Optional[int]]:
         """Parse a type specification, returns (type_name, size)."""
