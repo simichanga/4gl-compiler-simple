@@ -7,10 +7,10 @@ A modern, modular compiler for Informix 4GL, built with Python and LLVM.
 The compiler follows a clean, multi-pass architecture with clear separation of concerns:
 
 ```
-┌──────────────┐    ┌──────────────┐    ┌──────────────┐    ┌──────────────┐    ┌──────────────┐
-│    Lexer     │ →  │    Parser    │ →  │  Semantic    │ →  │   CodeGen    │ →  │    Output    │
-│   (tokens)   │    │    (AST)     │    │  (symbols)   │    │   (LLVM IR)  │    │  (obj/exe)   │
-└──────────────┘    └──────────────┘    └──────────────┘    └──────────────┘    └──────────────┘
++--------------+    +--------------+    +--------------+    +--------------+    +--------------+
+|    Lexer     | -> |    Parser    | -> |  Semantic    | -> |   CodeGen    | -> |    Output    |
+|   (tokens)   |    |    (AST)     |    |  (symbols)   |    |   (LLVM IR)  |    |  (obj/exe)   |
++--------------+    +--------------+    +--------------+    +--------------+    +--------------+
 ```
 
 ### Modules
@@ -141,39 +141,39 @@ END MAIN
 
 ```
 src/
-├── lexer/           # Lexical analysis
-│   ├── lexer.py     # Tokenizer
-│   └── tokens.py    # Token definitions
-├── parser/          # Syntax analysis
-│   ├── parser.py    # Recursive descent parser
-│   └── ast_nodes.py # AST node definitions
-├── types/           # Type system
-│   ├── primitives.py
-│   ├── compound.py
-│   ├── coercion.py
-│   ├── registry.py
-│   └── layout.py
-├── semantic/        # Semantic analysis
-│   ├── symbols.py
-│   ├── scope.py
-│   └── analyzer.py
-├── backend/         # Code generation backends
-│   └── llvm/
-│       ├── type_mapper.py
-│       ├── runtime.py
-│       └── backend.py
-├── codegen/         # Legacy code generator
-│   └── codegen.py
-├── pipeline.py      # Compilation orchestration
-├── main.py          # CLI entry point
-├── diagnostics.py   # Error/warning reporting
-└── logging_config.py
+|-- lexer/           # Lexical analysis
+|   |-- lexer.py     # Tokenizer
+|   +-- tokens.py    # Token definitions
+|-- parser/          # Syntax analysis
+|   |-- parser.py    # Recursive descent parser
+|   +-- ast_nodes.py # AST node definitions
+|-- types/           # Type system
+|   |-- primitives.py
+|   |-- compound.py
+|   |-- coercion.py
+|   |-- registry.py
+|   +-- layout.py
+|-- semantic/        # Semantic analysis
+|   |-- symbols.py
+|   |-- scope.py
+|   +-- analyzer.py
+|-- backend/         # Code generation backends
+|   +-- llvm/
+|       |-- type_mapper.py
+|       |-- runtime.py
+|       +-- backend.py
+|-- codegen/         # Legacy code generator
+|   +-- codegen.py
+|-- pipeline.py      # Compilation orchestration
+|-- main.py          # CLI entry point
+|-- diagnostics.py   # Error/warning reporting
++-- logging_config.py
 tests/
-├── test_types.py
-├── test_semantic.py
-├── test_pipeline.py
-├── test_backend_llvm.py
-└── ...
+|-- test_types.py
+|-- test_semantic.py
+|-- test_pipeline.py
+|-- test_backend_llvm.py
++-- ...
 ```
 
 ## Requirements

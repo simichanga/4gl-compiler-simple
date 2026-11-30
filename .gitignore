@@ -36,3 +36,4 @@ output/*/tokens.json
 # compiler output
 output/
 run.output
+src/runtime/build/
