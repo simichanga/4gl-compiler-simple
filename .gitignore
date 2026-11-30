@@ -33,3 +33,6 @@ output/*/tokens.json
 .DS_Store
 .venv
 .output
+# compiler output
+output/
+run.output
